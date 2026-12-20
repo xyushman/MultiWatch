@@ -1,0 +1,146 @@
+# Free host for 24/7 loop mode — recommendation
+
+Pick **Oracle Cloud Infrastructure Always Free — Ampere A1 (`VM.Standard.A1.Flex`)**.
+It is a real always-on Linux VM, not a sleeping PaaS container, and it includes
+enough outbound transfer for continuous streaming.
+
+## Why this one
+
+Verified against Oracle's Always Free documentation on 2026-12-20:
+
+- **Ampere A1 (Arm64):** first 1,500 OCPU hours and 9,000 GB hours per month
+  free, equivalent to **2 OCPUs and 12 GB RAM** running all month. Free for the
+  life of the account in the tenancy's home region.
+- **Outbound transfer:** 10 TB per month included.
+- **Block/boot storage and two AMD micro VMs** are also included.
+- Root access with your own SSH key, systemd, persistent disk — required by
+  `deploy/vps-loop.sh` (server + headless Chromium + persistent proxy pool).
+- Works on ARM64: `deploy/vps-loop.sh` now downloads Chrome for Testing
+  `linux-arm64` into `multiwatch/.browser/cft` and installs its runtime
+  libraries automatically when no system Chrome is found.
+
+## Create the instance
+
+1. Sign up at <https://www.oracle.com/cloud/free/> (card required for identity
+   verification; Always Free resources are not charged). Choose a **home
+   region** near you where `VM.Standard.A1.Flex` is offered — Always Free
+   applies in the home region.
+2. Console → **Compute → Instances → Create instance**:
+   - **Image:** Ubuntu 24.04 (or 22.04), ARM64 build.
+   - **Shape:** `VM.Standard.A1.Flex`, **2 OCPUs**, **4 GB memory** (more is
+     fine up to 12 GB, or 1 OCPU/6 GB).
+   - **Boot volume:** default (~50 GB) is enough.
+   - ** SSH keys:** paste your public key (`~/.ssh/id_ed25519.pub`).
+   - **Public IPv4:** assign one.
+3. Security list: keep inbound closed except SSH (22). Multiwatch binds
+   `127.0.0.1:8787` and the bridge `127.0.0.1:8899` only; do not open them.
+
+Why not the full 12 GB? Oracle may reclaim an A1 instance as idle when, over a
+7-day period, CPU 95th percentile < 20%, network utilization < 20%, **and**
+memory utilization < 20%. A headless Chromium playing video uses well under
+2 OCPUs of CPU and little network, so at 12 GB it can fall below 20% memory.
+At 4 GB the same browser working set is comfortably above 20% memory, so the
+idle condition is not met. 4 GB is also plenty for one headless player + the
+Node server. Keep an eye on `journalctl -u multiwatch-kiosk` after changes.
+
+Capacity for A1 shapes is sometimes exhausted in a region ("out of host
+capacity"). Retry, try another availability domain, or choose a different
+home region at signup.
+
+## Then deploy
+
+From the Windows machine:
+
+```powershell
+tar -czf "$env:TEMP\multiwatch.tgz" -C "D:\Side Work\Project\MultiView" `
+  --exclude=.git --exclude=.planning --exclude=.vscode `
+  --exclude=node_modules --exclude=dist --exclude=data multiwatch
+scp "$env:TEMP\multiwatch.tgz" ubuntu@<oracle-public-ip>:/tmp/multiwatch.tgz
+ssh ubuntu@<oracle-public-ip> 'sudo rm -rf /opt/multiwatch && sudo mkdir -p /opt/multiwatch && sudo tar -xzf /tmp/multiwatch.tgz -C /opt && sudo chown -R "$(id -un):$(id -gn)" /opt/multiwatch && rm -f /tmp/multiwatch.tgz'
+ssh ubuntu@<oracle-public-ip> 'cd /opt/multiwatch && sudo bash deploy/vps-loop.sh --video "<youtube-url-or-id>" --proxies 15 --retry 15'
+```
+
+Then follow [altare.md](altare.md) §3 to verify (`systemctl status`,
+`journalctl`, `curl /api/health`, `/api/proxies`). Add this to `~/.ssh/config`
+so the rest of the runbook applies as written:
+
+```sshconfig
+Host altare
+  HostName <oracle-public-ip>
+  User ubuntu
+  IdentityFile ~/.ssh/id_ed25519
+```
+
+## Other free hosts — verified 2026-12-20
+
+### Realistic alternatives
+
+1. **Your own spare PC / laptop / Raspberry Pi 4–5 (4 GB+) / old desktop.**
+   Truly ₹0/month if already owned; `npm run wall:pool` already runs the wall on
+   Windows, or use `deploy/vps-loop.sh` on Ubuntu. Needs home internet + power
+   + a UPS; residential IP is less likely to be challenged than a datacenter IP.
+   Use a cheap mini PC (~₹8–15k) if no spare hardware. Main downside: not
+   datacenter-reliable.
+2. **Student plans — free for a fixed period, not forever.**
+   - Azure for Students: $100 credit/year, renewed while enrolled, no card;
+     plus limited 12-month free services. 4 GB VMs cost ~$30+/month, so the
+     credit runs out; 1 GB B1s is too small for Chromium.
+   - GitHub Student Developer Pack: DigitalOcean $200 credit, Heroku $13/month
+     for 24 months, Azure credits. Enough for a 2 GB droplet for a year, not
+     an indefinite host.
+3. **Paid fallback (not free; only if Oracle capacity/signup fails):**
+   a KVM VPS with >= 2 GB RAM (better 4 GB), >= 2 vCPU and >= 1 TB transfer.
+   Hetzner Arm CAX11 (2 vCPU / 4 GB / 40 GB, around €4–6/month with IPv4) is
+   ARM64-ready with the current installer. A 2 GB VPS can work with 480p
+   playback; 4 GB is safer for 720p.
+
+### Credit-based PaaS — checked and rejected for this workload
+
+- **Railway Free** (the only no-card PaaS worth noting): $0 plan, $5 of
+  resource usage per month, **0.5 GB RAM / 1 vCPU maximum per service**, 1 GB
+  ephemeral disk, 0.5 GB volume. Services sleep after 5–10 min without
+  *outbound* traffic and wake on the next request — an actively streaming
+  browser keeps it awake. But the $5 buys only **500 MB RAM or 0.25 vCPU or
+  100 GB egress** per month, and usage draws from all at once ($10/GB RAM/mo,
+  $20/vCPU/mo, $0.05/GB egress). 720p video is roughly 800 GB/month (~$40
+  egress alone) and Chromium regularly exceeds the 0.5 GB RAM cap. When the $5
+  runs out, services stop until the next cycle. Fine for testing; not a free
+  24/7 host. New accounts also get a one-time 30-day trial ($5 built in,
+  1 GB RAM); that is temporary too.
+- **Fly.io Free**: $5/month credit once a card is added; ~256–512 MB Machines
+  are not enough for Chromium and the free credit does not cover video egress.
+- **Render Free**: 512 MB, spins down after inactivity, ephemeral disk, limited
+  bandwidth. Not 24/7 and not enough RAM.
+- **Koyeb**: the pricing page lists paid compute plans (Pro) and its free
+  allowance is for serverless Postgres; no viable free app compute tier.
+- **Northflank Free Sandbox**: always-on and no sleeping, but requires a payment
+  method and gives $20/month of resource credit. List prices are about
+  $0.01667/vCPU-hour (~$12/mo) and $0.00833/GB-hour (~$6/mo/GB), plus egress
+  at $0.06/GB — so 1 vCPU + 1 GB is about $18/month before video egress, which
+  alone would exceed the credit. Not viable 24/7.
+- **Hugging Face Spaces**: free personal accounts can host up to 2 Gradio
+  Spaces on ZeroGPU; Docker Spaces require a paid plan. Not a VM and not
+  persistent. Not suitable.
+- **GitHub Codespaces**: free core-hours are capped, idle timeout max 4 hours,
+  not a 24/7 host.
+- **GitHub Actions / Colab / Kaggle**: scheduled/notebook limits, no 24/7
+  process, and ToS restrictions.
+
+### Other cloud free tiers
+
+- **Google Cloud (`e2-micro`)**: 1 free VM in select US regions, 1 GB RAM and
+  only **1 GB outbound transfer per month** free from North America — unusable
+  for streaming; egress is billed beyond that. Too little RAM for Chromium.
+- **AWS Free plan**: credits up to $200 over 6 months, account closes after 6
+  months or when credits run out. Not permanent.
+- **Azure free account**: $200 credit for 30 days plus 12 months of select free
+  services, not an indefinite VM.
+- **Oracle Always Free**: the only real free-forever VM with practical
+  bandwidth. If A1 capacity is unavailable, retry/another availability domain,
+  or upgrade the account to Pay As You Go while keeping usage inside Always
+  Free limits and set budget alerts.
+
+If Oracle reclaims the instance or you need guaranteed uptime later, a paid
+tiny VPS (e.g. Hetzner CAX11-class ARM, ~€4–6/month) or converting the Oracle
+account to Pay As You Go while keeping within Always Free limits is the next
+step.

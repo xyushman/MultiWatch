@@ -86,7 +86,14 @@ param(
 
   # Use Cloudflare WARP local proxy mode (socks5://127.0.0.1:40000).
   # Requires Cloudflare WARP installed (`winget install Cloudflare.Warp`).
-  [switch] $Warp
+  [switch] $Warp,
+
+  # Use the local Proxy Pool + bridge: starts the bundled server when needed
+  # (`npm run serve`), lets the pool auto-harvest / verify free proxies (or use
+  # proxies you saved in the UI), then points the whole browser at the bridge
+  # on http://127.0.0.1:8899. Custom auth, WARP chains and Tor circuits only
+  # work through the bridge; --proxy-server alone cannot carry credentials.
+  [switch] $ProxyPool
 )
 
 $ErrorActionPreference = 'Stop'
@@ -96,17 +103,22 @@ $ErrorActionPreference = 'Stop'
 # `npm run wall` should work whether you started `npm run dev` (5173),
 # `vite preview` (4173), or a custom preview port such as 4180.
 if (-not $Url) {
-  foreach ($port in @(5173, 4173, 4180, 3000, 8080)) {
-    $candidate = "http://localhost:$port"
-    try {
-      $response = Invoke-WebRequest -Uri $candidate -UseBasicParsing -TimeoutSec 2
-      if ($response.StatusCode -eq 200) {
-        $Url = $candidate
-        break
-      }
-    } catch { }
+  if ($ProxyPool) {
+    # The pool lives on the bundled server; always point at it.
+    $Url = 'http://localhost:8787'
+  } else {
+    foreach ($port in @(5173, 4173, 4180, 8787, 3000, 8080)) {
+      $candidate = "http://localhost:$port"
+      try {
+        $response = Invoke-WebRequest -Uri $candidate -UseBasicParsing -TimeoutSec 2
+        if ($response.StatusCode -eq 200) {
+          $Url = $candidate
+          break
+        }
+      } catch { }
+    }
+    if (-not $Url) { $Url = 'http://localhost:5173' }
   }
-  if (-not $Url) { $Url = 'http://localhost:5173' }
 }
 
 # ── Proxy resolution ─────────────────────────────────────────────────────────
@@ -362,6 +374,87 @@ if ($Proxy -or $ProxyList -or $ProxyCountry) {
     -Randomize ([bool]$Shuffle)
 
   Write-Host ("Proxy OK: {0}  (exit IP {1}, {2})" -f $resolvedProxy.Endpoint, $resolvedProxy.ExitIp, $resolvedProxy.Country) -ForegroundColor Green
+}
+
+# ── Local proxy pool + bridge (-ProxyPool) ──────────────────────────────────
+$poolServerProc = $null
+
+if ($ProxyPool) {
+  $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+  $projectDir = Split-Path -Parent $scriptDir
+  $poolBase = 'http://127.0.0.1:8787'
+
+  $healthy = $false
+  try {
+    $health = Invoke-RestMethod -Uri "$poolBase/api/health" -TimeoutSec 2
+    $healthy = [bool]$health.ok
+  } catch { $healthy = $false }
+
+  if (-not $healthy) {
+    $nodeCmd = Get-Command node -ErrorAction SilentlyContinue
+    if (-not $nodeCmd) { throw 'Node.js is required for -ProxyPool. Install Node 20+ and reopen the shell.' }
+    if (-not (Test-Path -LiteralPath (Join-Path $projectDir 'dist\index.html'))) {
+      Write-Host 'Building the app for the local server (dist/ missing)...' -ForegroundColor DarkGray
+      Push-Location $projectDir
+      try {
+        & $nodeCmd.Source 'node_modules/vite/bin/vite.js' build 2>$null | Out-Null
+      } finally { Pop-Location }
+      if (-not (Test-Path -LiteralPath (Join-Path $projectDir 'dist\index.html'))) {
+        throw 'dist/index.html is missing and the build failed. Run `npm install; npm run build` in the multiwatch folder.'
+      }
+    }
+    Write-Host 'Starting local server (proxy bridge on http://127.0.0.1:8899)...' -ForegroundColor DarkGray
+    $poolServerProc = Start-Process -FilePath $nodeCmd.Source -ArgumentList @('server/index.js') -WorkingDirectory $projectDir -WindowStyle Hidden -PassThru
+    $started = Get-Date
+    while ((Get-Date) - $started -lt (New-TimeSpan -Seconds 10)) {
+      try {
+        $health = Invoke-RestMethod -Uri "$poolBase/api/health" -TimeoutSec 2
+        if ($health.ok) { $healthy = $true; break }
+      } catch { }
+      if ($poolServerProc.HasExited) { throw 'The local server exited immediately. Run `npm run serve` manually to see the error.' }
+      Start-Sleep -Milliseconds 400
+    }
+    if (-not $healthy) { throw 'The local server did not answer on http://127.0.0.1:8787.' }
+  }
+
+  $snap = Invoke-RestMethod -Uri "$poolBase/api/proxies" -TimeoutSec 15
+  $usable = @($snap.entries | Where-Object { $_.status -eq 'ok' })
+  $needsHarvest = (-not $snap.active -or $snap.active.kind -eq 'direct') -and $usable.Count -eq 0
+  if ($needsHarvest) {
+    Write-Host 'Proxy pool is empty - auto-harvesting and verifying free proxies (up to ~35s)...' -ForegroundColor Cyan
+    try {
+      Invoke-RestMethod -Uri "$poolBase/api/proxies/harvest" -Method Post -ContentType 'application/json' -Body '{}' -TimeoutSec 5 | Out-Null
+    } catch { }
+    $started = Get-Date
+    while ((Get-Date) - $started -lt (New-TimeSpan -Seconds 35)) {
+      Start-Sleep -Milliseconds 800
+      try { $snap = Invoke-RestMethod -Uri "$poolBase/api/proxies" -TimeoutSec 10 } catch { continue }
+      if ($snap.active -and $snap.active.kind -ne 'direct') { break }
+      if (-not $snap.harvest.running) { break }
+    }
+  }
+
+  $snap = Invoke-RestMethod -Uri "$poolBase/api/proxies" -TimeoutSec 15
+  if (-not $snap.bridge -or -not $snap.bridge.running) {
+    $bridgeError = if ($snap.bridge -and $snap.bridge.error) { ": $($snap.bridge.error)" } else { '' }
+    throw "Proxy bridge is not running$bridgeError. Run `npm run serve` manually to see why."
+  }
+  if (-not $snap.active -or $snap.active.kind -eq 'direct') {
+    Write-Warning 'No working pool proxy yet - traffic will fall through direct until one verifies.'
+  }
+
+  $bridge = $snap.bridge
+  $exitLabel = if ($snap.active -and $snap.active.exitIp) { $snap.active.exitIp } else { 'pool bridge' }
+  $countryLabel = if ($snap.active -and $snap.active.exitCountry) { $snap.active.exitCountry } elseif ($snap.active -and $snap.active.country) { $snap.active.country } else { 'pool' }
+  $resolvedProxy = [pscustomobject]@{
+    Endpoint     = "http://$($bridge.host):$($bridge.port)"
+    ExitIp       = $exitLabel
+    Country      = $countryLabel
+    Verified     = $true
+    WrongCountry = $false
+  }
+  $activeTitle = if ($snap.active) { $snap.active.title } else { 'Direct' }
+  Write-Host ("Proxy pool OK: {0} via {1} (active: {2})" -f $resolvedProxy.ExitIp, $resolvedProxy.Endpoint, $activeTitle) -ForegroundColor Green
 }
 
 # ── Cloudflare WARP local proxy ──────────────────────────────────────────────
@@ -620,5 +713,11 @@ try {
   if ($wireproxyProc -and -not $wireproxyProc.HasExited) {
     try { $wireproxyProc.Kill() } catch { /* already gone */ }
     Write-Host 'Wireproxy tunnel stopped.' -ForegroundColor DarkGray
+  }
+
+  # Stop the pool server if this launcher started it.
+  if ($poolServerProc -and -not $poolServerProc.HasExited) {
+    try { $poolServerProc.Kill() } catch { /* already gone */ }
+    Write-Host 'Local proxy pool server stopped.' -ForegroundColor DarkGray
   }
 }

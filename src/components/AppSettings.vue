@@ -207,6 +207,126 @@
       </p>
     </section>
 
+    <!-- ── Loop mode (24/7) ─────────────────────────────────────────────── -->
+    <section class="settings-section">
+      <div class="settings-row">
+        <div class="settings-row__text">
+          <h3 class="settings-row__title">
+            Loop mode <span class="badge">24/7</span>
+          </h3>
+          <p class="settings-row__desc">
+            Plays the attached single video. When it ends, verifies
+            <strong>{{ loopProxyCount }}</strong> fresh live proxies, switches
+            egress to a different exit, and replays the video through it.
+          </p>
+        </div>
+        <button
+          type="button"
+          class="switch"
+          :class="{ 'switch--on': loopEnabled }"
+          role="switch"
+          :aria-checked="loopEnabled"
+          aria-label="Loop mode (24/7)"
+          @click="setLoopEnabled(!loopEnabled)"
+        >
+          <span class="switch__thumb" />
+        </button>
+      </div>
+
+      <div class="loop-config">
+        <label class="loop-field">
+          <span>Proxies per cycle</span>
+          <input
+            class="loop-input"
+            type="number"
+            min="1"
+            max="25"
+            step="1"
+            :value="loopProxyCount"
+            @change="setLoopProxyCount($event.target.value)"
+          />
+        </label>
+        <label class="loop-field">
+          <span>Retry after failure (s)</span>
+          <input
+            class="loop-input"
+            type="number"
+            min="5"
+            max="600"
+            step="5"
+            :value="loopRetrySeconds"
+            @change="setLoopRetrySeconds($event.target.value)"
+          />
+        </label>
+      </div>
+
+      <p class="loop-state" :class="`loop-state--${loopPhase}`">
+        {{ loopStatusLabel }}
+        <template v-if="loopEnabled"> · {{ loopDetail }}</template>
+        <template v-if="loopCycles"> · {{ loopCycles }} switch{{ loopCycles === 1 ? '' : 'es' }}</template>
+        <template v-if="loopFailures"> · {{ loopFailures }} failed attempt{{ loopFailures === 1 ? '' : 's' }}</template>
+        <template v-if="loopLastCycleAt"> · last {{ formatTime(loopLastCycleAt) }}</template>
+      </p>
+
+      <p class="settings-note">
+        Applies only to a single YouTube video. Requires the local server
+        (<code>npm run serve</code> or <code>npm run wall:pool</code>) - in loop
+        mode the player does not natively repeat, so the end event can be caught.
+        On a VPS run <code>deploy/vps-loop.sh</code> (see README). URL parameters
+        <code>?loop=1</code>, <code>loopProxies=15</code> and
+        <code>loopRetry=15</code> override these settings for a launch link.
+      </p>
+    </section>
+
+    <!-- ── Proxy pool ────────────────────────────────────────────────────── -->
+    <section class="settings-section">
+      <div class="settings-row">
+        <div class="settings-row__text">
+          <h3 class="settings-row__title">
+            Proxy pool
+            <span class="badge">Local</span>
+          </h3>
+          <p class="settings-row__desc">
+            Auto-harvested free HTTP / HTTPS / SOCKS5 exits, your own proxies,
+            WARP chains and stream-isolated Tor circuits. Routes every screen
+            through the local bridge when Multiwatch is launched with the
+            bundled server.
+          </p>
+        </div>
+        <button type="button" class="btn btn-primary" @click="$emit('openProxyPool')">
+          Open proxy pool
+        </button>
+      </div>
+
+      <p v-if="poolStatus === 'ready' && poolSnap" class="proxy-pool-summary">
+        <span class="proxy-pool-summary__dot" :class="{ 'proxy-pool-summary__dot--ok': poolSnap.bridge.running }" />
+        Active: <strong>{{ poolSnap.active.title }}</strong>
+        <template v-if="poolSnap.active.exitIp"> · exit {{ poolSnap.active.exitIp }}</template>
+        <template v-if="poolSnap.active.exitPlace"> ({{ poolSnap.active.exitPlace }})</template>
+        · {{ poolSnap.entries.length }} pooled
+        · bridge {{ poolSnap.bridge.running ? `on :${poolSnap.bridge.port}` : 'stopped' }}
+      </p>
+      <p v-else-if="poolStatus === 'unavailable' || poolStatus === 'error'" class="settings-note">
+        Proxy pool is local-only — run <code>npm run serve</code> or launch with
+        <code>npm run wall</code> to manage proxies and start the bridge.
+      </p>
+
+      <div v-if="poolStatus === 'ready' && poolSnap" class="proxy-pool-chips">
+        <span class="badge" :class="poolSnap.warp.available ? 'proxy-chip--ok' : ''">
+          WARP :{{ poolSnap.warp.port }} {{ poolSnap.warp.available ? 'detected' : 'off' }}
+        </span>
+        <span class="badge" :class="poolSnap.tor.available ? 'proxy-chip--ok' : ''">
+          Tor {{ poolSnap.tor.available ? `:${poolSnap.tor.port}` : 'off' }}
+        </span>
+        <span class="badge" :class="poolSnap.settings.autoHarvest ? 'proxy-chip--ok' : ''">
+          Auto-harvest {{ poolSnap.settings.autoHarvest ? 'on' : 'off' }}
+        </span>
+        <span class="badge" :class="poolSnap.settings.warpForCustom ? 'proxy-chip--ok' : ''">
+          WARP chain {{ poolSnap.settings.warpForCustom ? 'on' : 'off' }}
+        </span>
+      </div>
+    </section>
+
     <!-- ── Proxy gateways ────────────────────────────────────────────────── -->
     <section class="settings-section">
       <div class="settings-row">
@@ -240,12 +360,12 @@
       </div>
 
       <div class="warning-box">
-        <strong>A browser cannot change your IP address.</strong>
-        Real rotating proxies require a server-side gateway that serves and rewrites
-        the embed page. Without one, rotation only refreshes the players. Routing
-        YouTube/Twitch through a proxy may violate their terms of service.
-        Automatic free-proxy fetching is not included: using proxy lists to avoid
-        platform spam checks is view manipulation.
+        <strong>These gateways only rewrite iframe URLs.</strong>
+        The browser cannot point an iframe at a raw socket. For real IP
+        rotation use the <strong>Proxy pool</strong> above with the bundled
+        bridge (<code>npm run wall</code>); the gateway list stays available
+        for URL-rewriting services. Routing YouTube/Twitch through a proxy may
+        violate their terms of service.
       </div>
     </section>
 
@@ -260,12 +380,14 @@ import { useVideosStore } from '../stores/videos.js';
 import { useKeepAwake } from '../composables/useKeepAwake.js';
 import { useRotation } from '../composables/useRotation.js';
 import { useToast } from '../composables/useToast.js';
+import { useProxyPool } from '../composables/useProxyPool.js';
+import { useLoopMode } from '../composables/useLoopMode.js';
 
 const props = defineProps({
   open: { type: Boolean, default: false },
 });
 
-defineEmits(['close']);
+defineEmits(['close', 'openProxyPool']);
 
 const MAX_PROXIES = 8;
 const screenPresets = [1, 2, 3, 4, 6, 8, 12, 16, 24, 36, 60];
@@ -296,8 +418,32 @@ const {
   rotateNow,
 } = useRotation();
 
+const {
+  enabled: loopEnabled,
+  proxyCount: loopProxyCount,
+  retrySeconds: loopRetrySeconds,
+  phase: loopPhase,
+  detail: loopDetail,
+  statusLabel: loopStatusLabel,
+  cycles: loopCycles,
+  failures: loopFailures,
+  lastCycleAt: loopLastCycleAt,
+  setEnabled: setLoopEnabled,
+  setProxyCount: setLoopProxyCount,
+  setRetrySeconds: setLoopRetrySeconds,
+} = useLoopMode();
+
+const {
+  snapshot: poolSnap,
+  status: poolStatus,
+  refresh: refreshPool,
+  startPolling: startPoolPolling,
+  stopPolling: stopPoolPolling,
+} = useProxyPool();
+
 const proxyText = ref('');
 const proxyError = ref('');
+const POLL_OWNER = 'settings';
 const now = ref(Date.now());
 let ticker = null;
 
@@ -326,17 +472,23 @@ watch(
       clearInterval(ticker);
       ticker = null;
     }
-    if (!isOpen) return;
+    if (!isOpen) {
+      stopPoolPolling(POLL_OWNER);
+      return;
+    }
 
     now.value = Date.now();
     ticker = setInterval(() => { now.value = Date.now(); }, 1000);
     proxyText.value = rotationProxies.value.join('\n');
     proxyError.value = '';
+    refreshPool();
+    startPoolPolling(POLL_OWNER);
   }
 );
 
 onBeforeUnmount(() => {
   if (ticker) clearInterval(ticker);
+  stopPoolPolling(POLL_OWNER);
 });
 
 function saveProxies() {
@@ -563,6 +715,67 @@ function resetCounter() {
   margin-left: auto;
   font-size: 0.72rem;
   color: var(--text-muted);
+}
+.proxy-pool-summary {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  font-size: 0.76rem;
+  color: var(--text-muted);
+  line-height: 1.5;
+}
+.proxy-pool-summary strong { color: var(--text-primary); font-weight: 600; }
+.proxy-pool-summary__dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--text-muted);
+  flex-shrink: 0;
+}
+.proxy-pool-summary__dot--ok { background: var(--success); }
+.proxy-pool-chips { display: flex; flex-wrap: wrap; gap: 5px; }
+.proxy-chip--ok {
+  color: var(--success);
+  border-color: rgba(61, 220, 132, 0.32);
+  background: rgba(61, 220, 132, 0.1);
+}
+
+/* Loop mode */
+.loop-config {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+.loop-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 0.72rem;
+  color: var(--text-muted);
+}
+.loop-input {
+  width: 100%;
+  padding: 7px 9px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--bg);
+  color: var(--text-primary);
+  font-size: 0.78rem;
+  outline: none;
+}
+.loop-input:focus { border-color: var(--border-focus); }
+.loop-state {
+  font-size: 0.74rem;
+  color: var(--text-muted);
+  line-height: 1.5;
+}
+.loop-state--cycling { color: var(--accent-hover); }
+.loop-state--retrying,
+.loop-state--unsupported { color: var(--warning); }
+.loop-state--waiting { color: var(--success); }
+@media (max-width: 480px) {
+  .loop-config { grid-template-columns: 1fr; }
 }
 .warning-box {
   padding: 10px 12px;

@@ -10,8 +10,10 @@
     "preview": "vite preview",
     "serve": "node server/index.js",
     "start": "node server/index.js",
+    "test:proxy": "node scripts/test-proxy-pool.mjs",
     "wall": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/start-multiwatch.ps1",
-    "wall:preview": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/start-multiwatch.ps1 -Url http://localhost:4173"
+    "wall:preview": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/start-multiwatch.ps1 -Url http://localhost:4173",
+    "wall:pool": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/start-multiwatch.ps1 -ProxyPool"
   },
   "dependencies": {
     "pinia": "^3.0.4",

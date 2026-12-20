@@ -13,23 +13,32 @@
       :first-run="firstRun"
       @close="screensOpen = false"
     />
-    <AppSettings :open="settingsOpen" @close="settingsOpen = false" />
+    <AppSettings
+      :open="settingsOpen"
+      @close="settingsOpen = false"
+      @openProxyPool="handleOpenProxyPool"
+    />
+    <ProxyPoolModal :open="proxyPoolOpen" @close="proxyPoolOpen = false" />
+    <LoopStatus />
     <ToastNotification />
   </div>
 </template>
 
 <script setup>
-import { computed, onMounted, ref } from 'vue';
+import { computed, onMounted, ref, watch } from 'vue';
 import AppHeader from './components/AppHeader.vue';
 import VideoGrid from './components/VideoGrid.vue';
 import ScreenSetup from './components/ScreenSetup.vue';
 import AppSettings from './components/AppSettings.vue';
+import ProxyPoolModal from './components/ProxyPoolModal.vue';
+import LoopStatus from './components/LoopStatus.vue';
 import ToastNotification from './components/ToastNotification.vue';
 import { useTheme } from './composables/useTheme.js';
 import { useToast } from './composables/useToast.js';
 import { useKeepAwake } from './composables/useKeepAwake.js';
 import { useRotation } from './composables/useRotation.js';
 import { useResume } from './composables/useResume.js';
+import { useLoopMode } from './composables/useLoopMode.js';
 import { useCloudSync } from './composables/useCloudSync.js';
 import { useVideosStore } from './stores/videos.js';
 
@@ -38,13 +47,52 @@ const { success, info } = useToast();
 const store = useVideosStore();
 
 const { init: initKeepAwake } = useKeepAwake();
-const { init: initRotation } = useRotation();
+const { init: initRotation, epoch: rotationEpoch } = useRotation();
 const { init: initResume } = useResume();
+const { init: initLoop, enabled: loopModeEnabled } = useLoopMode();
 const { init: initCloudSync, clearRemote } = useCloudSync();
 
 const headerEl = ref(null);
 const screensOpen = ref(false);
 const settingsOpen = ref(false);
+const proxyPoolOpen = ref(false);
+
+// Each stream rotation also advances the local proxy pool when its server is
+// running (static deployments have no /api/proxies; that failure stays silent).
+watch(rotationEpoch, (epoch) => {
+  if (!epoch) return;
+  rotatePoolForRotation();
+});
+
+// Each new pasted URL is another wall change; advance the pool egress too so
+// a fresh exit is used. Static deployments have no /api/proxies; stays silent.
+let previousSource = store.mirrorSource;
+watch(
+  () => store.mirrorSource,
+  (next, prev) => {
+    const before = prev ?? previousSource;
+    previousSource = next;
+    if (next && before && next !== before) rotatePoolForRotation();
+  },
+);
+
+async function rotatePoolForRotation() {
+  try {
+    const res = await fetch('/api/proxies/rotate', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ reason: 'rotation' }),
+    });
+    if (!res.ok) return;
+    const data = await res.json();
+    if (data?.active?.title) info(`Proxy pool rotated to ${data.active.title}.`);
+  } catch { /* no local pool */ }
+}
+
+function handleOpenProxyPool() {
+  settingsOpen.value = false;
+  proxyPoolOpen.value = true;
+}
 
 const firstRun = computed(
   () => store.screenCount === null && store.videos.length === 0
@@ -81,11 +129,17 @@ onMounted(async () => {
     }
   }
 
-  // Share/follow the wall through the server. A share link is an explicit
-  // one-off view, so it must not adopt - or overwrite - the server's state.
+  // Loop mode (24/7): watch the single video's player for its end event.
+  initLoop(store);
+
+  // Share/follow the wall through the server. A share link or a loop-mode
+  // player is an explicit one-off view: it must not adopt - or overwrite - the
+  // server's saved wall (otherwise a reload would replace the single looping
+  // video with whatever wall the server still holds).
+  const isolatedView = loadedFromUrl || loopModeEnabled.value;
   const adopted = await initCloudSync(store, {
-    adopt: !loadedFromUrl,
-    push: !loadedFromUrl,
+    adopt: !isolatedView,
+    push: !isolatedView,
   });
 
   // Count this wall start once. If something was added during load (which
@@ -96,7 +150,7 @@ onMounted(async () => {
   }
 
   // First visit with nothing saved and nothing adopted: ask for a screen count.
-  if (!loadedFromUrl && !adopted && store.screenCount === null && !store.videos.length) {
+  if (!isolatedView && !adopted && store.screenCount === null && !store.videos.length) {
     screensOpen.value = true;
   }
 });

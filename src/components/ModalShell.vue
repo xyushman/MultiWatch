@@ -5,6 +5,7 @@
         <div
           ref="dialogEl"
           class="modal"
+          :class="{ 'modal--wide': wide }"
           role="dialog"
           aria-modal="true"
           :aria-label="title"
@@ -40,6 +41,7 @@ const props = defineProps({
   open:     { type: Boolean, default: false },
   title:    { type: String,  required: true },
   subtitle: { type: String,  default: '' },
+  wide:     { type: Boolean, default: false },
 });
 
 const emit = defineEmits(['close']);
@@ -100,6 +102,8 @@ onBeforeUnmount(() => {
   color: var(--text-primary);
   outline: none;
 }
+
+.modal--wide { width: min(860px, 100%); }
 
 .modal__head {
   position: sticky;

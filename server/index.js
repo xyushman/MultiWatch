@@ -1,18 +1,28 @@
-// Standalone server: serves the built SPA and the /api/state endpoint.
+// Standalone server: serves the built SPA, the /api/state sync endpoint and
+// the local proxy pool API + bridge (/api/proxies).
 //
 // Used by:
 //   * `npm run serve` on your own machine
 //   * Railway (connect the repo, build `npm run build`, start `npm run serve`)
+//   * scripts/start-multiwatch.ps1 -ProxyPool (spawns this server for the bridge)
 //
 // Vercel does not use this file; it uses api/state.js instead.
+//
+// The proxy pool API is localhost-only: it stores proxy credentials and
+// forwards traffic, so it must never be exposed on a public host.
 
 import { createServer } from 'node:http';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { readState, writeState, backend } from './store.js';
+import { handleProxyApi } from './proxy-api.js';
+import { startBridge, stopBridge, flushPool } from './proxy-pool.js';
 
 const PORT = Number(process.env.PORT || 8787);
+// Bind loopback on single-host/VPS installs (HOST=127.0.0.1); default keeps
+// PaaS deployments (Railway) reachable on the injected public interface.
+const HOST = process.env.HOST || '0.0.0.0';
 const here = path.dirname(fileURLToPath(import.meta.url));
 const DIST = path.join(here, '..', 'dist');
 
@@ -105,11 +115,30 @@ async function serveStatic(req, res, pathname) {
   res.end(req.method === 'HEAD' ? undefined : data);
 }
 
+// The proxy pool stores credentials and opens tunnels, so only accept
+// requests that both come from loopback and carry a loopback Host header
+// (the Host check blocks DNS-rebinding pages from reaching 127.0.0.1).
+function isLocalRequest(req) {
+  const address = req.socket.remoteAddress || '';
+  const fromLoopback = address === '127.0.0.1' || address === '::1' || address === '::ffff:127.0.0.1';
+  if (!fromLoopback) return false;
+  const host = String(req.headers.host || '').toLowerCase();
+  const hostname = host.replace(/:\d+$/, '').replace(/^\[|\]$/g, '');
+  return hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '::1';
+}
+
 const server = createServer(async (req, res) => {
   const url = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
   const { pathname } = url;
 
   try {
+    if (pathname === '/api/proxies' || pathname.startsWith('/api/proxies/')) {
+      if (!isLocalRequest(req)) {
+        return sendJson(res, 403, { error: 'proxy pool is managed from localhost only' });
+      }
+      return await handleProxyApi(req, res, url, { sendJson, readBody });
+    }
+
     if (pathname === '/api/state') {
       if (req.method === 'GET') {
         const state = await readState();
@@ -141,6 +170,29 @@ const server = createServer(async (req, res) => {
   }
 });
 
-server.listen(PORT, () => {
-  console.log(`Multiwatch on http://localhost:${PORT}  (state backend: ${backend})`);
+server.listen(PORT, HOST, () => {
+  console.log(`Multiwatch on http://${HOST === '127.0.0.1' || HOST === '::1' ? HOST : 'localhost'}:${PORT}  (state backend: ${backend})`);
+  startBridge().then((info) => {
+    if (info.running) {
+      console.log(`Proxy bridge on ${info.url}  (POST /api/proxies/harvest to fill the pool)`);
+    } else {
+      console.log(`Proxy bridge not started: ${info.error || 'unknown error'}`);
+    }
+  }).catch((error) => {
+    console.log(`Proxy bridge not started: ${error?.message || error}`);
+  });
 });
+
+async function shutdown(signal) {
+  process.exitCode = 0;
+  try {
+    await stopBridge();
+  } catch { /* already closed */ }
+  try {
+    await flushPool();
+  } catch { /* nothing to write */ }
+  console.log(`Multiwatch stopped (${signal}).`);
+  process.exit(0);
+}
+process.once('SIGINT', () => { shutdown('SIGINT'); });
+process.once('SIGTERM', () => { shutdown('SIGTERM'); });

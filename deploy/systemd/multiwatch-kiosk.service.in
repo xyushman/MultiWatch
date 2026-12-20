@@ -1,0 +1,21 @@
+[Unit]
+Description=Multiwatch 24/7 loop-mode browser (headless Chromium)
+After=multiwatch.service network-online.target
+Wants=multiwatch.service network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=@RUN_USER@
+Group=@RUN_GROUP@
+WorkingDirectory=@PROJECT_DIR@
+EnvironmentFile=/etc/multiwatch/multiwatch.env
+ExecStart=/bin/bash @PROJECT_DIR@/deploy/run-kiosk.sh
+Restart=always
+RestartSec=5
+KillMode=control-group
+TimeoutStopSec=20
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

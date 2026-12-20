@@ -34,6 +34,14 @@ Watch several YouTube, Twitch, and Kick streams side by side in one grid.
 - **Looping YouTube videos.** YouTube embeds use `loop=1`, so regular videos
   repeat until you change the URL. Twitch and Kick live streams run
   continuously; Twitch VODs and clips still stop at the end.
+- **24/7 loop mode.** For a single YouTube video: when the player reports the
+  video ended, the page verifies N fresh live free proxies (default 15), switches
+  the local bridge egress to a different exit, and replays the video through it
+  — retrying with backoff if the refresh fails. Native YouTube looping is turned
+  off while loop mode runs so the real end event is caught. Configure in
+  **Settings → Loop mode**, or launch with `?loop=1&loopProxies=15&loopRetry=15`.
+  Needs the local Node server; on a VPS `deploy/vps-loop.sh` installs it as two
+  systemd services (see [deploy/altare.md](deploy/altare.md)).
 - **Supported links.** YouTube `watch?v=`, `youtu.be`, Shorts, `/live/`,
   `/embed/` and `/v/` links; Twitch channels, VODs and clips; Kick live channels.
   Kick VOD pages are rejected because the public Kick player only embeds a
@@ -43,8 +51,14 @@ Watch several YouTube, Twitch, and Kick streams side by side in one grid.
   near-silent audio loop so the display does not sleep and the tab is less
   likely to be frozen while backgrounded. It defaults to on.
 - **Rotating streams.** Optionally re-create every player on a timer (15 min,
-  30 min, 1 hour, or 2 hours). This is useful for stale streams. It is **not**
-  an IP proxy.
+  30 min, 1 hour, or 2 hours). This is useful for stale streams. Each rotation
+  also advances the local proxy pool egress when its server is running. It is
+  **not** an IP proxy by itself.
+- **Proxy pool (local bridge).** `npm run wall:pool` (or `npm run serve` plus
+  **Settings → Proxy pool**) manages HTTP / HTTPS / SOCKS5 / SOCKS4 proxies:
+  auto-harvested free exits, your own pasted proxies (with `user:pass`), a
+  WARP → custom-proxy chain and stream-isolated Tor circuits. Every browser
+  connection is forwarded through the local bridge (`127.0.0.1:8899`).
 - **Layouts.** Auto, Focus, Rows, and Columns. Auto follows the screen count;
   the other presets override it.
 - **Themes.** Dark and light.
@@ -53,8 +67,13 @@ Watch several YouTube, Twitch, and Kick streams side by side in one grid.
 
 - **A web page cannot change your IP address.** The proxy/gateway fields only
   route the iframe URL through a gateway you host yourself. JavaScript cannot
-  apply an HTTP proxy to a cross-origin YouTube/Twitch iframe. Do not expect
-  the proxy fields to hide your IP.
+  apply an HTTP proxy to a cross-origin YouTube/Twitch iframe. To route the
+  whole browser, use the launcher or the local proxy pool bridge below —
+  never a static browser-only deployment.
+- **The proxy pool needs the local Node server.** It is mounted on `/api/proxies`
+  from `server/index.js` only, is reachable from localhost only, and does not
+  exist on Vercel/serverless. It stores proxy credentials in `data/proxy-pool.json`
+  on your machine; keep that file private.
 - **Background playback is not guaranteed.** Browsers may pause or throttle a
   hidden tab, and Windows can still sleep or suspend the browser. Wake Lock
   only keeps the *display* awake. See "Running a wall unattended" below for the
@@ -63,6 +82,11 @@ Watch several YouTube, Twitch, and Kick streams side by side in one grid.
   video still needs a real browser. A static SPA cannot run without one,
   serverless hosts only run functions on request, and running a headless
   browser against streaming platforms violates their terms.
+- **Loop mode still needs a browser and the local Node server.** The cycle
+  endpoint verifies every free proxy before switching, but public exits are slow
+  and short-lived; a refresh may return fewer than requested and is retried with
+  backoff. Free-proxy exits and datacenter VPS IPs can also be challenged by
+  YouTube regardless of the proxy. Do not use this to inflate views.
 - **Do not use this to inflate views.** Running the same video on many screens
   with rotating proxies is view manipulation, violates platform rules, and can
   get accounts or channels banned.
@@ -168,6 +192,133 @@ wall that has to stay up, pass `-Proxy`/`-ProxyList` with a paid endpoint.
 Per-screen proxy rotation is deliberately not implemented: it cannot be done
 from a browser page, and rotating proxies per viewer is view manipulation.
 
+### Proxy pool (local bridge)
+
+`npm run wall:pool` starts the bundled server if it is not already running,
+auto-harvests and verifies a few free proxies when the pool is empty, and opens
+the wall with `--proxy-server=http://127.0.0.1:8899`. That `:8899` listener is a
+localhost HTTP proxy bridge: Chrome cannot put credentials in `--proxy-server`
+and cannot chain hops, so the bridge takes each browser connection and dials
+the active pool route itself.
+
+Manage it from **Settings → Proxy pool** while `npm run serve` (or `npm run wall`)
+is running:
+
+- **Add your own** — one per line, any mix of
+  `http://user:pass@host:port`, `https://host:port`, `socks5://user:pass@host:port`,
+  `socks4://host:port`, `host:port:user:pass`, or bare `host:port` (HTTP).
+  New entries are verified with a real exit-IP probe before they are selected.
+- **Auto-harvest** (on by default) — pulls the public Monosans HTTP / SOCKS5
+  lists and Proxifly's `free-proxy-list` (elite, non-transparent entries only)
+  over HTTPS, skips private addresses, tests candidates through the same wire
+  layer (HTTPS exit probe, falling back to HTTP), keeps at most 3 per known
+  country, and refreshes auto-free entries every 20 minutes. It triggers only
+  when the pool has no healthy route and is rate-limited to once per 2 minutes.
+- **Auto-switch** (on by default) — if the active route fails twice, it is
+  marked dead and the pool moves to the next healthy entry; when none remain
+  it clears the active route and triggers auto-harvest (if enabled).
+- **WARP → custom proxy** — when enabled, every custom entry's chain is
+  `127.0.0.1:40000` (Cloudflare WARP local proxy, first hop) followed by your
+  custom proxy (second hop, including auth). The panel shows whether WARP is
+  detected on `:40000`. Auto-free entries are never chained through WARP.
+- **Tor SOCKS5 circuit (stream-isolated)** — detects a local Tor SOCKS5
+  listener on `:9150` or `:9050`, races 4 circuits in parallel using the Tor
+  `IsolateSOCKSAuth` username/password convention so each circuit gets its own
+  Tor stream-isolation key, and cycles the best four for bridge connections.
+- **Rotate now** switches to the next healthy route; each app stream rotation
+  also advances the pool when the server is reachable.
+
+Tor itself is not bundled: start Tor Browser (listens on `:9150`) or a Tor
+daemon with `SocksPort 9050`. WARP is not bundled either: install Cloudflare WARP
+with `warp-cli mode proxy` (default `:40000`), or use the portable
+`scripts/wireproxy.exe` + `wgcf-profile.conf` fallback from the launcher.
+
+**Local API** (`http://127.0.0.1:8787`, loopback + loopback `Host` only):
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| GET | `/api/proxies` | Snapshot: entries, active route, bridge, WARP, Tor, harvest |
+| POST | `/api/proxies/add` | `{ "text": "socks5://user:pass@host:port\n..." }` |
+| POST | `/api/proxies/:id/test` | Re-verify one entry |
+| DELETE | `/api/proxies/:id` | Remove an entry |
+| POST | `/api/proxies/select` | `{ "id": "<entryId>" \| "tor" \| "direct" }` |
+| POST | `/api/proxies/rotate` | Advance to the next working route |
+| POST | `/api/proxies/cycle` | Loop mode: `{ "count": 15 }` verify fresh live free proxies, replace auto-free entries, switch to a different exit |
+| POST | `/api/proxies/harvest` | Start a harvest (`{ "wait": true }` to block) |
+| POST | `/api/proxies/tor/race` | Race 4 new isolated Tor circuits |
+| POST | `/api/proxies/settings` | `{ autoHarvest, autoSwitch, warpForCustom }` |
+
+Settings and the pool persist in `data/proxy-pool.json` (gitignored). The bridge
+runs inside the Node server; stop the server with `Ctrl+C` to stop it.
+`npm run test:proxy` runs the self-contained wire/pool/bridge test against local
+mock proxies (no internet needed).
+
+Public free proxies are slow, short-lived, and often dead; the verifier removes
+dead ones rather than routing through them. The harvest and the regular
+`-ProxyCountry` launcher path rely on the same public list. For a wall that must
+stay up, add a paid proxy or your own WARP chain instead.
+
+## 24/7 loop mode
+
+Loop mode plays one attached YouTube video, waits for its real `ended` event,
+then asks the local server to refresh the pool and switch exits before replaying
+the same video. It is off by default.
+
+- **Turn it on** in **Settings → Loop mode** (single YouTube video only), or
+  open the wall with:
+  `?v=yt:<videoId>&screens=1&mirror=0&loop=1&loopProxies=15&loopRetry=15`.
+  `loopProxies` (1–25, default 15) is how many fresh verified proxies each cycle
+  requests; `loopRetry` (5–600 s, default 15) is the retry base delay.
+- **End detection.** The panel stops passing YouTube's native `loop=1` while
+  loop mode is active, subscribes to the iframe player (`enablejsapi=1`), and
+  treats `playerState 0` / `onStateChange(0)` after playback as the end of the
+  video. While loop mode is on, the page opts out of shared-wall cloud sync so a
+  saved multi-screen wall cannot overwrite the looping player on reload.
+- **The cycle (`POST /api/proxies/cycle`).** The Node server fetches the public
+  Monosans HTTP/SOCKS5 lists (Proxifly elite as fallback), tests candidates
+  concurrently through the same wire layer (`HTTPS` exit probe, then `HTTP`),
+  stops as soon as `count` proxies are verified (deadline 45 s), replaces the
+  auto-free entries with those fresh entries (custom entries are never touched),
+  and activates the fastest fresh proxy whose endpoint and exit IP differ from
+  the one that just played. The page then bumps its player epoch; the iframe is
+  fully re-created with a cache-buster and loads the same video through the new
+  route. The video plays from the start.
+- **Failures.** If no candidate verifies (or the server is unreachable), the
+  old exit is kept, the page logs the error, and it retries `loopRetry` seconds
+  later with backoff (up to 2 minutes, 4×). It never tight-loops.
+- **Status.** The bottom-left pill (`LoopStatus.vue`) shows waiting / switching
+  / retrying, cycle count, last result (verified count, exit IP/place, active
+  route, elapsed time) and the recent event log. The settings panel mirrors it.
+- **Requirements.** The bundled Node server must be running (`npm run serve` or
+  the VPS installer) because the cycle endpoint and `127.0.0.1:8899` bridge live
+  there; Vercel/serverless has no proxy pool and loop mode cannot cycle there.
+
+### VPS deployment (altare)
+
+`deploy/vps-loop.sh` installs loop mode as two systemd services on a
+Debian/Ubuntu host. It installs Node 22, Chromium/Chrome and builds the app,
+writes `/etc/multiwatch/multiwatch.env` (bound to `127.0.0.1`), and starts
+`multiwatch.service` (server + bridge) and `multiwatch-kiosk.service` (headless
+Chromium with the loop URL, all traffic through `127.0.0.1:8899`).
+
+```bash
+sudo bash deploy/vps-loop.sh \
+  --video 'https://www.youtube.com/watch?v=<id>' \
+  --proxies 15 --retry 15
+```
+
+Useful flags: `--mode xvfb` (virtual display instead of headless), `--no-sandbox`
+(if the kernel blocks Chromium's sandbox), `--proxies`, `--retry`, `--port`,
+`--bridge-port`, `--user`, `--no-apt`, `--uninstall`. Logs:
+`journalctl -u multiwatch -u multiwatch-kiosk -f`. The full step-by-step runbook
+for the `altare` host — sync, install, verify, change video, troubleshooting — is
+[deploy/altare.md](deploy/altare.md). `deploy/loop-url.mjs` generates the exact
+loop URL locally:
+
+```bash
+node deploy/loop-url.mjs 'https://youtu.be/<id>' --proxies 15 --retry 15
+```
+
 ## Shared state (24/7)
 
 Optional. Keeps the current wall on a server so it survives reboots and follows
@@ -217,7 +368,9 @@ matters to you.
 
 ```bash
 npm install
-npm run dev
+npm run dev      # Vite on :5173 (proxies /api to :8787)
+npm run serve    # optional: local server + proxy bridge on :8787 / :8899
+npm run wall:pool  # optional: launch browser through the pool bridge
 ```
 
 Production build and preview:
@@ -225,6 +378,7 @@ Production build and preview:
 ```bash
 npm run build
 npx vite preview --port 4173 --host 127.0.0.1
+npm run test:proxy   # self-contained proxy wire/pool/bridge test (no internet)
 ```
 
 ## Structure
@@ -235,10 +389,23 @@ npx vite preview --port 4173 --host 127.0.0.1
 - `src/composables/useResume.js` - keeps hidden players playing, without reloads
 - `src/composables/useCloudSync.js` - adopts/pushes the shared wall state
 - `src/composables/useRotation.js` - timed player refresh / gateway templates
+- `src/composables/useLoopMode.js` - 24/7 end-of-video detection + proxy cycle + replay
+- `src/composables/useProxyPool.js` - client for the local proxy pool API
+- `src/components/LoopStatus.vue` - loop mode status pill and event log
+- `src/components/ProxyPoolModal.vue` - proxy pool settings (pool, WARP, Tor, harvest)
 - `server/store.js` - state storage (Upstash REST or a JSON file)
-- `server/index.js` - static server + `/api/state` for Railway/self-hosting
+- `server/index.js` - static server + `/api/state` + local `/api/proxies` + bridge
+- `server/proxy-wire.js` - HTTP CONNECT / SOCKS5 / SOCKS4 / TLS chain + exit probe
+- `server/proxy-pool.js` - pool state, verification, harvest, cycle, Tor race, bridge
+- `server/proxy-api.js` - local-only `/api/proxies` routes
 - `api/state.js` - the same endpoint as a Vercel serverless function
-- `scripts/start-multiwatch.ps1` - launcher: no throttling, no sleep, proxy
+- `scripts/start-multiwatch.ps1` - launcher: no throttling, no sleep, proxy, `-ProxyPool`
+- `scripts/test-proxy-pool.mjs` - self-contained pool test with local mock proxies
+- `deploy/loop-url.mjs` - builds the loop-mode launch URL from a YouTube URL/ID
+- `deploy/run-kiosk.sh` - headless/Xvfb Chromium launcher through the bridge
+- `deploy/vps-loop.sh` - VPS installer: Node/Chromium, build, env, systemd units
+- `deploy/systemd/` - `multiwatch.service` and `multiwatch-kiosk.service` templates
+- `deploy/altare.md` - VPS runbook (sync, install, verify, operate, troubleshoot)
 - `src/components/ScreenSetup.vue` - first-run and custom screen count
-- `src/components/AppSettings.vue` - always active, screens, mirror, rotation
+- `src/components/AppSettings.vue` - always active, screens, mirror, rotation, loop mode, proxy pool
 - `src/components/VideoGrid.vue` - grid and empty screen slots

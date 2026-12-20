@@ -112,6 +112,7 @@ import { ref, computed, watch, onUnmounted } from 'vue';
 import { useEmbedFactory } from '../composables/useEmbedFactory.js';
 import { useRotation } from '../composables/useRotation.js';
 import { useResume } from '../composables/useResume.js';
+import { useLoopMode } from '../composables/useLoopMode.js';
 
 const props = defineProps({
   video:   { type: Object, required: true },
@@ -127,6 +128,7 @@ defineEmits(['remove', 'solo']);
 const { buildEmbedUrl } = useEmbedFactory();
 const { epoch, rotateUrl } = useRotation();
 const { resumeToken } = useResume();
+const { enabled: loopEnabled, loopEpoch } = useLoopMode();
 
 const reloadKey = ref(0);
 const iframeEl = ref(null);
@@ -185,12 +187,27 @@ onUnmounted(() => {
 });
 
 // Rotation changes the URL (proxy + cache-buster) *and* the key, so the player
-// is fully re-created instead of just navigating.
+// is fully re-created instead of just navigating. Loop mode also bumps its own
+// epoch after every proxy switch so replay always starts a fresh player.
 const iframeKey = computed(
-  () => `${props.video.id}:${reloadKey.value}:${epoch.value}`
+  () => `${props.video.id}:${reloadKey.value}:${epoch.value}:${loopEpoch.value}:${loopEnabled.value ? 'loop' : 'native'}`
 );
 
-const embedUrl = computed(() => rotateUrl(buildEmbedUrl(props.video)));
+const embedUrl = computed(() => {
+  let url = rotateUrl(buildEmbedUrl(props.video));
+  if (loopEnabled.value) {
+    try {
+      // Disable native YouTube looping: loop mode needs the real `ended` event
+      // to fetch a fresh proxy and replay through it.
+      const parsed = new URL(url, window.location.href);
+      parsed.searchParams.delete('loop');
+      parsed.searchParams.delete('playlist');
+      parsed.searchParams.set('_loop', String(loopEpoch.value));
+      url = parsed.toString();
+    } catch { /* keep the URL as-is */ }
+  }
+  return url;
+});
 
 const panelStyle = computed(() => {
   const s = {};
