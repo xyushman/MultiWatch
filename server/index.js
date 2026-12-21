@@ -11,14 +11,16 @@
 //
 // The proxy pool API stores proxy credentials and forwards traffic. Access is
 // allowed from:
-//   * loopback (same machine / container / local browser) as before, or
+//   * loopback (same machine / container / local browser), or
+//   * a same-origin remote browser (CSRF-checked via Origin /
+//     Sec-Fetch-Site), when no admin token is configured, or
 //   * a remote admin who signs in with MULTIWATCH_ADMIN_TOKEN
 //     (POST /api/auth/login -> HttpOnly SameSite=Strict session cookie), or
 //     presents the token as `Authorization: Bearer <token>`.
-// When MULTIWATCH_ADMIN_TOKEN is not set the pool stays local-only. Loopback
-// requests are checked for a loopback Host and loopback browser Origin;
-// cookie sessions are checked for same-origin Origin / Sec-Fetch-Site. All
-// proxy mutations require JSON bodies so cross-origin forms cannot fire them.
+// Remote management is open by default; setting MULTIWATCH_ADMIN_TOKEN locks
+// /api/proxies* behind that token. Loopback requests are checked for a
+// loopback Host and loopback browser Origin. All proxy mutations require JSON
+// bodies so cross-origin forms cannot fire them.
 
 import { createServer } from 'node:http';
 import { promises as fs } from 'node:fs';
@@ -32,7 +34,8 @@ import { createAdminAuth, MIN_ADMIN_TOKEN_LENGTH } from './auth.js';
 const PORT = Number(process.env.PORT || 8787);
 const HOST = process.env.HOST || '0.0.0.0';
 const BODY_LIMIT_BYTES = 64 * 1024;
-// Remote admin token for /api/proxies. Leave unset for local-only mode.
+// Optional remote admin token for /api/proxies. Leave unset for open
+// same-origin remote access.
 const ADMIN_TOKEN = String(process.env.MULTIWATCH_ADMIN_TOKEN || '').trim();
 // Opt-in for the Docker case where the browser runs on the host and reaches the
 // container through a loopback-only published port: the container then sees
@@ -362,7 +365,18 @@ function authorizeProxyRequest(req, res) {
   // 1. Loopback (same machine / container browser) — always allowed.
   if (isLocalRequest(req)) return true;
 
-  // 2. API clients may present the admin token directly.
+  // 2. No admin token configured: remote management is open, but browsers
+  //    must still be same-origin (blocks cross-site pages from driving the
+  //    pool via a visitor's browser).
+  if (!auth.configured) {
+    if (!sessionRequestAllowed(req)) {
+      sendJson(res, 403, { error: 'cross-site request blocked', code: 'cross_site_blocked' });
+      return false;
+    }
+    return true;
+  }
+
+  // 3. API clients may present the admin token directly.
   const bearer = bearerFrom(req);
   if (bearer !== null) {
     if (auth.verifyToken(bearer)) return true;
@@ -377,7 +391,7 @@ function authorizeProxyRequest(req, res) {
     return false;
   }
 
-  // 3. Signed-in admin browser session (HttpOnly SameSite=Strict cookie).
+  // 4. Signed-in admin browser session (HttpOnly SameSite=Strict cookie).
   if (auth.hasSession(req)) {
     if (!sessionRequestAllowed(req)) {
       sendJson(res, 403, { error: 'cross-site request blocked', code: 'cross_site_blocked' });
@@ -386,14 +400,6 @@ function authorizeProxyRequest(req, res) {
     return true;
   }
 
-  // 4. No remote admin configured: keep the pool local-only.
-  if (!auth.configured) {
-    sendJson(res, 403, {
-      error: 'proxy pool is local-only on this server (set MULTIWATCH_ADMIN_TOKEN to manage it remotely)',
-      code: 'local_only',
-    });
-    return false;
-  }
   sendJson(res, 401, { error: 'admin sign-in required to manage the proxy pool', code: 'admin_required' });
   return false;
 }
@@ -579,7 +585,7 @@ server.listen(PORT, HOST, () => {
   console.log(`Multiwatch on http://${HOST === '127.0.0.1' || HOST === '::1' ? HOST : 'localhost'}:${PORT}  (state backend: ${backend})`);
   console.log(auth.configured
     ? 'Proxy pool admin: local or MULTIWATCH_ADMIN_TOKEN sign-in (POST /api/auth/login)'
-    : 'Proxy pool: local-only (set MULTIWATCH_ADMIN_TOKEN to manage it remotely)');
+    : 'Proxy pool: open to same-origin clients (set MULTIWATCH_ADMIN_TOKEN to restrict remote management)');
   startBridge().then((info) => {
     if (info.running) {
       console.log(`Proxy bridge on ${info.url}  (POST /api/proxies/harvest to fill the pool)`);

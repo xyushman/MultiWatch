@@ -284,14 +284,15 @@
         <div class="settings-row__text">
           <h3 class="settings-row__title">
             Proxy pool
-            <span class="badge">Local + admin</span>
+            <span class="badge">Local + remote</span>
           </h3>
           <p class="settings-row__desc">
             Auto-harvested free HTTP / HTTPS / SOCKS5 exits, your own proxies,
             WARP chains and stream-isolated Tor circuits. Routes every screen
-            through the server bridge (local, Docker or Fly). Local browsers
-            connect directly; remote admins sign in with the server's
-            <code>MULTIWATCH_ADMIN_TOKEN</code>.
+            through the server bridge (local, Docker or Fly) and is managed
+            directly from this page. Optionally set
+            <code>MULTIWATCH_ADMIN_TOKEN</code> on the server to require admin
+            sign-in for remote access.
           </p>
         </div>
         <button type="button" class="btn btn-primary" @click="$emit('openProxyPool')">
@@ -312,9 +313,9 @@
         server's <code>MULTIWATCH_ADMIN_TOKEN</code>.
       </p>
       <p v-else-if="poolStatus === 'locked'" class="settings-note">
-        Proxy pool is locked to the server itself — set
-        <code>MULTIWATCH_ADMIN_TOKEN</code> (16+ characters) on the deployment
-        to manage it from this browser.
+        Proxy pool access was blocked for this origin — open the app on its
+        deployed URL, or set <code>MULTIWATCH_ADMIN_TOKEN</code> if this server
+        should require admin sign-in.
       </p>
       <p v-else-if="poolStatus === 'unavailable' || poolStatus === 'error' || poolStatus === 'loading'" class="settings-note">
         Proxy pool is not reachable on this deployment — run the bundled server

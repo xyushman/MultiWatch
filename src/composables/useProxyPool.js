@@ -5,9 +5,11 @@ import { ref } from 'vue';
  *
  * Served by the bundled Node server (`npm run serve` or Docker):
  *   * On the same machine / container the pool is open (local loopback).
- *   * On a remote deployment (Fly, VPS, Docker port) set MULTIWATCH_ADMIN_TOKEN
- *     on the server and sign in from Settings -> Proxy pool. The session is an
- *     HttpOnly, SameSite=Strict cookie; the token is never stored in the page.
+ *   * On a remote deployment (Fly, VPS, Docker port) same-origin browsers
+ *     manage the pool directly with no token. If the server sets
+ *     MULTIWATCH_ADMIN_TOKEN, Settings -> Proxy pool asks for that token and
+ *     exchanges it for an HttpOnly, SameSite=Strict session cookie; the token
+ *     is never stored in the page.
  *   * Serverless/static deployments have no API: the pool reports "unavailable"
  *     rather than pretending to route traffic.
  *
@@ -79,10 +81,10 @@ async function api(path, { method = 'GET', body } = {}) {
       });
     }
     if (response.status === 403 && data?.code === 'local_only') {
-      throw poolError(data.error || 'Proxy pool is local-only on this server.', { localOnly: true, code: 'local_only' });
+      throw poolError(data.error || 'Proxy pool access was blocked for this origin.', { localOnly: true, code: 'local_only' });
     }
     if (response.status === 403 && data?.code === 'admin_not_configured') {
-      throw poolError(data.error || 'Remote admin is not configured on this server.', { notConfigured: true, code: 'admin_not_configured' });
+      throw poolError(data.error || 'Proxy pool access was blocked by server configuration.', { notConfigured: true, code: 'admin_not_configured' });
     }
     if (response.status === 403 && data?.code === 'cross_site_blocked') {
       throw poolError(data.error || 'Request blocked: sign in again from this site.', { crossSite: true, code: 'cross_site_blocked' });

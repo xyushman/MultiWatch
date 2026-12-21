@@ -233,7 +233,39 @@ try {
   assert.equal(res.json.bridge.screenBridges[0].running, true);
 
   let raw = await rawRequest({ path: '/api/proxies', headers: { Host: 'evil.example' } });
-  assert.equal(raw.status, 403, 'non-loopback Host must be rejected');
+  assert.equal(raw.status, 200, 'remote API access works without a token');
+  raw = await rawRequest({
+    path: '/api/proxies',
+    headers: {
+      Host: 'multiwatch.fly.dev',
+      'X-Forwarded-Proto': 'https',
+      Origin: 'https://multiwatch.fly.dev',
+      'Sec-Fetch-Site': 'same-origin',
+    },
+  });
+  assert.equal(raw.status, 200, 'same-origin remote browser must be accepted without a token');
+  raw = await rawRequest({
+    path: '/api/proxies',
+    headers: {
+      Host: 'multiwatch.fly.dev',
+      'X-Forwarded-Proto': 'https',
+      Origin: 'https://evil.example',
+    },
+  });
+  assert.equal(raw.status, 403, 'cross-origin remote browser must be rejected');
+  raw = await rawRequest({
+    method: 'POST',
+    path: '/api/proxies/rotate',
+    headers: {
+      Host: 'multiwatch.fly.dev',
+      'X-Forwarded-Proto': 'https',
+      Origin: 'https://evil.example',
+      'Sec-Fetch-Site': 'cross-site',
+      'Content-Type': 'application/json',
+    },
+    body: '{}',
+  });
+  assert.equal(raw.status, 403, 'cross-site remote mutations must be rejected');
   raw = await rawRequest({
     path: '/api/proxies',
     headers: { Host: `127.0.0.1:${serverPort}`, Origin: 'http://evil.example' },
@@ -243,7 +275,7 @@ try {
     path: '/api/proxies',
     headers: { Host: `127.0.0.1:${serverPort}`, 'X-Forwarded-For': '203.0.113.9' },
   });
-  assert.equal(raw.status, 403, 'forwarded requests must be rejected');
+  assert.equal(raw.status, 200, 'remote non-browser clients are allowed without a token');
   raw = await rawRequest({
     path: '/api/proxies',
     headers: { Host: `127.0.0.1:${serverPort}`, 'Sec-Fetch-Site': 'cross-site' },

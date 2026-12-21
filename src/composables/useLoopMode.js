@@ -166,8 +166,11 @@ async function callCycle() {
       if (response.status === 401) {
         throw new Error('Admin sign-in required — open Settings → Proxy pool and sign in, then retry.');
       }
+      if (response.status === 403 && data?.code === 'cross_site_blocked') {
+        throw new Error('Request blocked: open the deployed app URL and retry from there.');
+      }
       if (response.status === 403 && data?.code === 'local_only') {
-        throw new Error('Proxy pool is locked to this server — set MULTIWATCH_ADMIN_TOKEN to manage it remotely.');
+        throw new Error('Proxy pool access was blocked for this origin.');
       }
       throw new Error(data?.error || `Proxy switch failed (HTTP ${response.status}).`);
     }

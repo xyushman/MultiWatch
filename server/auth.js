@@ -1,9 +1,12 @@
-// Admin authentication for the proxy pool API.
+// Admin authentication for the proxy pool API (optional gate).
 //
-// Two ways a request can manage the pool:
-//   * loopback / local-only access (no admin token configured), or
-//   * a same-origin browser with an admin session cookie created by signing in
-//     with MULTIWATCH_ADMIN_TOKEN.
+// When MULTIWATCH_ADMIN_TOKEN is configured, a non-loopback request can manage
+// the pool only by:
+//   * presenting the token as Authorization: Bearer <token>, or
+//   * signing in (POST /api/auth/login) and receiving a session cookie.
+//
+// Loopback is always allowed. When no token is configured, remote same-origin
+// browser access is allowed directly and this module only reports status.
 //
 // The token is never stored in plaintext on the wire after login: sessions are
 // random 256-bit values kept in memory with an expiry, and the cookie is
@@ -47,7 +50,7 @@ function sha256(value) {
 
 /**
  * @param {object} options
- * @param {string} [options.token] MULTIWATCH_ADMIN_TOKEN (empty = local-only).
+ * @param {string} [options.token] MULTIWATCH_ADMIN_TOKEN (empty = remote management open).
  */
 export function createAdminAuth({
   token = '',

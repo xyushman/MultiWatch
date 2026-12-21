@@ -133,7 +133,7 @@ async function postScreen(action, body, timeoutMs = 15000) {
       if (response.status === 401) {
         message = 'Admin sign-in required — open Settings → Proxy pool and sign in to use a pool proxy.';
       } else if (blocked) {
-        message = 'Proxy pool is locked to the server (set MULTIWATCH_ADMIN_TOKEN to manage it remotely).';
+        message = 'Proxy pool access was blocked for this origin — open the deployed app URL and retry.';
       }
       const extra = {};
       if (response.status === 404 || response.status === 501 || blocked) extra.unavailable = true;

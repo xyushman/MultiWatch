@@ -42,18 +42,24 @@ fly auth login
 fly apps create multiwatch               # skip if the app already exists
 fly volumes create mwdata -a multiwatch --region iad --size 1 --yes
 fly secrets set MW_VIDEO='https://www.youtube.com/watch?v=<id>' -a multiwatch
-fly secrets set MULTIWATCH_ADMIN_TOKEN="$(openssl rand -hex 24)" -a multiwatch
 fly deploy -a multiwatch
 ```
 
-`MULTIWATCH_ADMIN_TOKEN` unlocks **Settings → Proxy pool** from your browser on
-`https://<app>.fly.dev`: open the panel, enter the token once, and the server
-sets an HttpOnly SameSite=Strict session cookie (Secure over HTTPS, 12 h).
-Without the secret the panel says the pool is locked to the server and
-`/api/proxies*` answers 403 `local_only` to non-loopback clients; the Machine's
-kiosk Chromium is loopback and works either way. To change the token, set the
-secret again (`fly secrets set ...`); existing sessions are invalidated on
-restart. Remote API clients can use `Authorization: Bearer <token>`.
+No admin-token secret is required: open **Settings → Proxy pool** from your
+browser on `https://<app>.fly.dev` and manage the pool directly. Same-origin
+checks still block other websites from driving the API through a visitor's
+browser. To gate remote management behind an admin token instead, add:
+
+```bash
+fly secrets set MULTIWATCH_ADMIN_TOKEN="$(openssl rand -hex 24)" -a multiwatch
+```
+
+With the secret set, non-loopback requests need a signed-in session (sign in
+from **Settings → Proxy pool**; the server sets an HttpOnly SameSite=Strict
+session cookie, Secure over HTTPS, 12 h) or `Authorization: Bearer <token>`.
+Without the secret the panel opens with no sign-in. To change the token, set
+the secret again; existing sessions are invalidated on restart. The Machine's
+kiosk Chromium is loopback and never needs a token.
 
 `fly.toml` in the repo root sets the 2 GB machine, the `/data` mount, the
 health check on `/api/health`, and `min_machines_running = 1` so the Machine
@@ -211,11 +217,13 @@ curl -s https://multiwatch.fly.dev/api/health; echo
 The wall is at `https://<app>.fly.dev/`. The loop status pill (bottom-left)
 should show `Loop waiting for end 15 proxies · 0 cycles`.
 
-`/api/proxies*` accepts loopback (the Machine itself) or an admin session/token.
-From your browser at `https://<app>.fly.dev`, open **Settings → Proxy pool** and
-sign in with `MULTIWATCH_ADMIN_TOKEN`; without the secret an external
-`/api/proxies` request returns **403 `local_only`** (expected). From the
-Machine console (loopback, no token needed):
+`/api/proxies*` accepts loopback (the Machine itself) and same-origin remote
+browsers. From your browser at `https://<app>.fly.dev`, open **Settings →
+Proxy pool** and manage it directly — no token is needed unless you set
+`MULTIWATCH_ADMIN_TOKEN`, in which case sign in from the panel (or send
+`Authorization: Bearer <token>`; unsigned requests get `401 admin_required`).
+Cross-site browser requests are refused with `403 cross_site_blocked`. From the
+Machine console (loopback):
 
 ```bash
 fly ssh console -C 'curl -s http://127.0.0.1:8787/api/proxies'

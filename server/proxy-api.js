@@ -1,5 +1,5 @@
-// Local API for the Multiwatch proxy pool. Mounted by server/index.js only
-// (serverless deployments do not run a proxy bridge).
+// Proxy pool API for Multiwatch. Mounted by server/index.js only (serverless
+// deployments do not run a proxy bridge).
 
 import {
   getSnapshot,

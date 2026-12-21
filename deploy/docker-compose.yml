@@ -8,9 +8,9 @@
 #
 # Open http://127.0.0.1:8787 to watch. Leave MW_VIDEO empty (or set
 # MW_KIOSK=0) to run the web wall only without the headless Chromium loop.
-# The container healthcheck hits /api/health. The proxy pool is local-only
-# unless MULTIWATCH_ADMIN_TOKEN is set, in which case Settings -> Proxy pool
-# asks remote admins to sign in with that token.
+# The container healthcheck hits /api/health. Settings -> Proxy pool works
+# directly from the published UI (same-origin); set MULTIWATCH_ADMIN_TOKEN
+# only if you want remote management gated behind an admin sign-in.
 
 name: multiwatch
 
@@ -25,9 +25,9 @@ services:
     stop_grace_period: 20s
     ports:
       # Loopback-only by default; set MW_BIND=0.0.0.0 if remote viewers should
-      # reach the wall/state API. With MULTIWATCH_ADMIN_TOKEN set, remote
-      # admins can sign in with that token, but only over HTTPS when exposed
-      # to untrusted networks (put TLS in front, e.g. Caddy/Nginx/Cloudflare).
+      # reach the wall/state API. Settings -> Proxy pool then works from the
+      # published UI. Optionally set MULTIWATCH_ADMIN_TOKEN to gate remote
+      # management; put HTTPS in front before exposing to untrusted networks.
       - "${MW_BIND:-127.0.0.1}:${MW_PORT:-8787}:8787"
     environment:
       MW_VIDEO: "${MW_VIDEO:-}"
@@ -36,8 +36,9 @@ services:
       MW_KIOSK: "${MW_KIOSK:-auto}"
       MW_NO_SANDBOX: "${MW_NO_SANDBOX:-1}"
       TZ: "${TZ:-UTC}"
-      # Remote admin token for Settings -> Proxy pool (16+ chars). Empty keeps
-      # the proxy pool local-only. Generate: openssl rand -hex 24
+      # Optional admin token for Settings -> Proxy pool (16+ chars). Empty
+      # leaves remote management open for same-origin requests.
+      # Generate: openssl rand -hex 24
       MULTIWATCH_ADMIN_TOKEN: "${MULTIWATCH_ADMIN_TOKEN:-}"
       # Optional legacy host-only Docker helper; not needed with a token.
       MULTIWATCH_TRUST_PRIVATE_PEERS: "${MULTIWATCH_TRUST_PRIVATE_PEERS:-0}"

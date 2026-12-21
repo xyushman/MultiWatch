@@ -13,9 +13,9 @@
     <div v-else-if="!snap && status === 'auth'" class="pool-empty pool-auth">
       <h3 class="pool-empty__title">Admin sign-in required</h3>
       <p class="pool-empty__text">
-        This server exposes its proxy pool to the administrator only. Enter the
-        <code>MULTIWATCH_ADMIN_TOKEN</code> configured on the deployment to
-        manage proxies from this browser.
+        This server sets <code>MULTIWATCH_ADMIN_TOKEN</code>, so remote proxy
+        management requires admin sign-in. Enter the token configured on the
+        deployment to manage proxies from this browser.
       </p>
       <form class="pool-auth__form" autocomplete="off" @submit.prevent="onSignIn">
         <label class="pool-auth__label" for="pool-admin-token">Admin token</label>
@@ -42,13 +42,13 @@
     </div>
 
     <div v-else-if="!snap && status === 'locked'" class="pool-empty">
-      <h3 class="pool-empty__title">Proxy pool is locked on this server</h3>
+      <h3 class="pool-empty__title">Proxy pool access is locked</h3>
       <p class="pool-empty__text">
-        This deployment does not have a remote admin token configured, so the
-        proxy pool only accepts requests from the server itself (localhost).
-        Set <code>MULTIWATCH_ADMIN_TOKEN</code> (16+ characters) in the server
-        environment and restart it to manage the pool from this browser. The
-        server's own kiosk Chromium keeps using the pool.
+        This server rejected the request. Open the app on its deployed URL
+        (same origin as the API) and try again. If you want remote management
+        gated, set <code>MULTIWATCH_ADMIN_TOKEN</code> (16+ characters) in the
+        server environment and restart; non-loopback requests then require
+        admin sign-in.
       </p>
       <p v-if="error" class="pool-empty__error">{{ error }}</p>
       <button class="btn btn--primary" type="button" @click="refresh()">Retry</button>
