@@ -38,14 +38,16 @@ async function readFileState() {
 }
 
 async function writeFileState(value) {
-  writeQueue = writeQueue.then(async () => {
+  // Recover from a previous failed write so later writes still run.
+  const run = writeQueue.catch(() => {}).then(async () => {
     await fs.mkdir(path.dirname(DATA_FILE), { recursive: true });
     // Write then rename so a crash cannot leave a half-written state file.
-    const temp = `${DATA_FILE}.tmp`;
+    const temp = `${DATA_FILE}.${process.pid}.tmp`;
     await fs.writeFile(temp, JSON.stringify(value, null, 2), 'utf8');
     await fs.rename(temp, DATA_FILE);
   });
-  return writeQueue;
+  writeQueue = run;
+  return run;
 }
 
 export async function readState() {

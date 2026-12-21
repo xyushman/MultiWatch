@@ -64,6 +64,8 @@ MW_VIDEO=https://www.youtube.com/watch?v=dQw4w9WgXcQ
 MW_PROXIES=15
 # Base retry delay in seconds when a cycle fails (5-600).
 MW_RETRY=15
+# auto = kiosk loop when MW_VIDEO is set; 0 = web wall only; 1 = require kiosk.
+MW_KIOSK=auto
 TZ=UTC
 EOF
   log "wrote $ENV_FILE — set MW_VIDEO, then rerun: bash $REPO/deploy/lightning/start-wall.sh"
@@ -81,7 +83,8 @@ fi
 # 3. Container. Always replace: an old container does not survive a restart.
 docker rm -f multiwatch >/dev/null 2>&1 || true
 log "starting multiwatch container"
-docker run -d --name multiwatch --init --restart unless-stopped \
+# The image entrypoint already runs tini as PID 1, so no --init here.
+docker run -d --name multiwatch --restart unless-stopped \
   -p 8787:8787 \
   -v "$DATA_DIR:/data" \
   --env-file "$ENV_FILE" \

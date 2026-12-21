@@ -14,6 +14,10 @@ dist-ssr
 
 # Runtime state for `npm run serve` (never commit a synced wall URL)
 data
+deploy/.env
+.env
+.env.*
+!.env.example
 
 # Editor directories and files
 .browser

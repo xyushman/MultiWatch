@@ -1,5 +1,6 @@
-# Never copy local state, build output or credentials into the image.
+# Never copy local state, build output, secrets or dev-only files into the image.
 .git
+.github
 .gitignore
 .planning
 .vscode
@@ -7,7 +8,23 @@
 node_modules
 dist
 data
+api
+scripts
 *.log
 *.tgz
 *.tar
 *.deb
+.env
+**/.env
+.env.*
+deploy/.env
+README.md
+deploy/*.md
+deploy/lightning
+deploy/systemd
+deploy/docker-compose.yml
+deploy/docker.env.example
+deploy/run-kiosk.sh
+deploy/vps-loop.sh
+fly.toml
+vercel.json

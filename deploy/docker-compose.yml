@@ -1,12 +1,16 @@
-# Run Multiwatch loop mode with Docker Compose.
+# Production-ish Docker Compose service for Multiwatch.
 #
-#   cp deploy/docker.env.example deploy/.env    # set MW_VIDEO
-#   docker compose -f deploy/docker-compose.yml up -d --build
+#   cp deploy/docker.env.example deploy/.env   # set MW_VIDEO for loop mode
+#   docker compose --env-file deploy/.env -f deploy/docker-compose.yml up -d --build
+#   docker compose -f deploy/docker-compose.yml ps
 #   docker compose -f deploy/docker-compose.yml logs -f
 #   docker compose -f deploy/docker-compose.yml down
 #
-# Open http://127.0.0.1:8787 to watch. The container's own headless Chromium
-# drives the loop; /api/proxies is loopback-only inside the container.
+# Open http://127.0.0.1:8787 to watch. Leave MW_VIDEO empty (or set
+# MW_KIOSK=0) to run the web wall only without the headless Chromium loop.
+# The container healthcheck hits /api/health; /api/proxies is loopback-only.
+
+name: multiwatch
 
 services:
   multiwatch:
@@ -15,17 +19,29 @@ services:
       dockerfile: Dockerfile
     image: multiwatch-loop:latest
     container_name: multiwatch
-    init: true
     restart: unless-stopped
+    stop_grace_period: 20s
     ports:
-      - "8787:8787"
+      # Loopback-only by default; change to "8787:8787" only if remote viewers
+      # should reach the wall/state API, and keep MULTIWATCH_TRUST_PRIVATE_PEERS=0.
+      - "${MW_BIND:-127.0.0.1}:${MW_PORT:-8787}:8787"
     environment:
-      MW_VIDEO: "${MW_VIDEO:?set MW_VIDEO in deploy/.env (YouTube URL or video ID)}"
+      MW_VIDEO: "${MW_VIDEO:-}"
       MW_PROXIES: "${MW_PROXIES:-15}"
       MW_RETRY: "${MW_RETRY:-15}"
+      MW_KIOSK: "${MW_KIOSK:-auto}"
+      MW_NO_SANDBOX: "${MW_NO_SANDBOX:-1}"
       TZ: "${TZ:-UTC}"
+      # Optional: let a host browser use the proxy pool panel through a
+      # loopback-only published port (see README production notes).
+      MULTIWATCH_TRUST_PRIVATE_PEERS: "${MULTIWATCH_TRUST_PRIVATE_PEERS:-0}"
     volumes:
       - multiwatch-data:/data
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
 
 volumes:
   multiwatch-data:

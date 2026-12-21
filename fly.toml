@@ -19,6 +19,7 @@ primary_region = "bom"
 [env]
   PORT = "8787"
   HOST = "0.0.0.0"
+  MW_KIOSK = "auto"
   MULTIWATCH_BRIDGE_PORT = "8899"
   MULTIWATCH_POOL_FILE = "/data/proxy-pool.json"
   MULTIWATCH_DATA_FILE = "/data/state.json"

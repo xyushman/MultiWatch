@@ -389,21 +389,78 @@ node deploy/loop-url.mjs 'https://youtu.be/<id>' --proxies 15 --retry 15
 
 ### Docker, Fly.io and Lightning AI
 
-The repo also ships a container image (Node server + proxy bridge + headless
-Chromium in one process tree), so loop mode can run anywhere Docker runs:
+The repo ships a production container image: Node server + local proxy bridge
++ headless Chromium in one image. The image runs tini as PID 1, starts the
+server and Chromium as the unprivileged `node` user, ships a `HEALTHCHECK`
+against `/api/health`, and persists wall state and the proxy pool in `/data`.
+
+**Compose (recommended):**
+
+```bash
+cp deploy/docker.env.example deploy/.env     # set MW_VIDEO (or leave blank)
+docker compose --env-file deploy/.env -f deploy/docker-compose.yml up -d --build
+docker compose -f deploy/docker-compose.yml ps
+curl -s http://127.0.0.1:8787/api/health
+```
+
+**Plain Docker:**
 
 ```bash
 docker build -t multiwatch-loop .
-docker run -d --name multiwatch --init --restart unless-stopped \
-  -p 8787:8787 -v multiwatch-data:/data \
+# 24/7 loop mode: headless Chromium plays the video through the local bridge
+docker run -d --name multiwatch --restart unless-stopped \
+  -p 127.0.0.1:8787:8787 -v multiwatch-data:/data \
   -e MW_VIDEO='https://youtu.be/<id>' multiwatch-loop
+# Web wall only (on demand viewing, no headless Chromium)
+docker run -d --name multiwatch --restart unless-stopped \
+  -p 127.0.0.1:8787:8787 -v multiwatch-data:/data \
+  -e MW_KIOSK=0 multiwatch-loop
 ```
 
-`MW_VIDEO` accepts a YouTube URL, `youtu.be` link, or bare ID; `MW_PROXIES`
-(default 15) and `MW_RETRY` (default 15) set the cycle. State and the proxy pool
-live in `/data`. The entrypoint takes ownership of a root-mounted volume, drops
-to `node`, starts the server, waits for `/api/health`, and supervises Chromium.
-Compose: `docker compose -f deploy/docker-compose.yml up -d --build`.
+To use **Settings → Proxy pool** from a host browser against a container, keep
+the port bound to loopback and add `-e MULTIWATCH_TRUST_PRIVATE_PEERS=1`
+(Compose: set it in `deploy/.env`). Without it the pool panel answers 403 to
+host browsers while the container's own Chromium keeps working.
+
+`MW_VIDEO` accepts a YouTube URL, `youtu.be` link, or bare ID; with `MW_KIOSK=auto`
+(the default) a non-empty `MW_VIDEO` starts the kiosk Chromium loop, and an empty
+one runs the web server only. `MW_WATCH_URL` overrides the generated loop URL.
+`MW_PROXIES` (default 15) and `MW_RETRY` (default 15) set the cycle. The
+entrypoint takes ownership of a root-mounted volume, drops to `node`, waits for
+`/api/health`, supervises Chromium (restarting it with backoff if it exits), and
+on `docker stop` forwards SIGTERM so state and the pool flush cleanly. Chromium
+needs `MW_NO_SANDBOX=1` (the default) inside Docker; set it to `0` only if you
+add the kernel capabilities/userns needed for Chrome's sandbox. `MW_KIOSK=1`
+forces kiosk mode and fails fast if neither `MW_VIDEO` nor `MW_WATCH_URL` is set.
+
+**Production notes**
+
+- `/api/proxies*` is loopback-only: the peer address, `Host`, `Origin`,
+  `Sec-Fetch-Site` and forwarded headers are all checked, and non-JSON bodies
+  are refused. The container's own Chromium is loopback inside the container
+  and works unconditionally. This means **Settings → Proxy pool is not usable
+  from a host browser by default**, because Docker NAT makes the peer look like
+  the bridge gateway, not 127.0.0.1. Two safe ways to manage the pool in
+  Docker:
+  1. **Opt-in trusted gateway** (recommended, Compose default port is bound to
+     `127.0.0.1` only): run with `-p 127.0.0.1:8787:8787` and
+     `-e MULTIWATCH_TRUST_PRIVATE_PEERS=1` (or set it in `deploy/.env`).
+     Loopback `Host`/`Origin` checks still apply, so only do this when the
+     published port is loopback-bound. Never combine it with `-p 8787:8787`
+     on a public host.
+  2. On Linux, run with `--network host` so `127.0.0.1:8787` is host loopback;
+     no opt-in flag is needed.
+  Everywhere else, publishing `-p 8787:8787` exposes the wall and `/api/state`
+  only; `/api/proxies*` answers 403.
+- `GET /api/health` returns `{"ok":true,"backend":"file"}` (or `"upstash"`) and
+  is used by both Docker and Fly checks. JSON API bodies are capped at 64 KB and
+  must be `application/json`; unknown `/api/*` paths return JSON 404s.
+- The container uses a named volume (`multiwatch-data`) for `/data`; back up
+  `/data/state.json` and `/data/proxy-pool.json` to keep wall/pool state.
+  `docker compose ... down` keeps the volume; add `-v` only to wipe it.
+- Logs: `docker compose -f deploy/docker-compose.yml logs -f` (json-file driver
+  capped at 3 × 10 MB in Compose). Chromium prints harmless DBus warnings in a
+  container without a system bus.
 
 - **Fly.io** — `fly.toml` deploys one always-on 2 GB Machine with a `/data`
   volume and a health check. Works, but is not free: ≈ $13.6/month after the
@@ -429,6 +486,16 @@ npm run serve        # http://localhost:8787  (state backend: file)
 
 `GET /api/state` returns the stored wall (or `{"empty":true}`), `PUT /api/state`
 replaces it. `GET /api/health` reports which backend is active.
+
+`server/index.js` is production-hardened for standalone/Docker use: signals
+shut down cleanly (in-flight requests drain, bridges close, pool flushes),
+unknown `/api/*` paths return JSON 404s, request bodies are size-limited, and
+static files are served only from `dist` with security headers
+(`X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`). The proxy pool
+API is localhost-only, including the browser `Origin` / `Sec-Fetch-Site` and
+`X-Forwarded-*` checks; JSON-only POST/PUT blocks cross-origin form posts. Use
+`HOST=127.0.0.1` on a VPS where a reverse proxy fronts the wall (the proxy
+cannot reach `/api/proxies`).
 
 With `npm run dev` in another terminal, Vite proxies `/api` to port 8787, so the
 app syncs while you develop. `vite preview` uses the same proxy rule by default.

@@ -130,6 +130,36 @@ async function call(method, pathName, body, headers = {}) {
   return { status: response.status, json };
 }
 
+function rawRequest({ method = 'GET', path: reqPath = '/', headers = {}, body = null } = {}) {
+  return new Promise((resolve, reject) => {
+    const payload = body === null || body === undefined ? null : Buffer.from(body);
+    const finalHeaders = { ...headers };
+    if (payload && finalHeaders['Content-Length'] === undefined && finalHeaders['content-length'] === undefined) {
+      finalHeaders['Content-Length'] = payload.length;
+    }
+    const req = http.request({
+      host: '127.0.0.1',
+      port: serverPort,
+      path: reqPath,
+      method,
+      headers: finalHeaders,
+    }, (response) => {
+      const chunks = [];
+      response.on('data', (chunk) => chunks.push(chunk));
+      response.on('end', () => {
+        resolve({
+          status: response.statusCode,
+          headers: response.headers,
+          text: Buffer.concat(chunks).toString('utf8'),
+        });
+      });
+    });
+    req.on('error', reject);
+    if (payload) req.write(payload);
+    req.end();
+  });
+}
+
 let failed = false;
 try {
   await waitForHealth();
@@ -201,20 +231,116 @@ try {
   assert.equal(res.status, 200);
   assert.equal(res.json.screens.list.length, 60);
   assert.equal(res.json.bridge.screenBridges[0].running, true);
-  const guardedStatus = await new Promise((resolve, reject) => {
-    const req = http.request({
-      host: '127.0.0.1', port: serverPort, path: '/api/proxies', method: 'GET',
-      headers: { Host: 'evil.example' },
-    }, (response) => {
-      response.resume();
-      resolve(response.statusCode);
-    });
-    req.on('error', reject);
-    req.end();
-  });
-  assert.equal(guardedStatus, 403);
 
-  console.log('screen proxy API tests passed: attach, per-screen bridge, video-change rotation, same-video no-op, cooldown, shared-route isolation, guard');
+  let raw = await rawRequest({ path: '/api/proxies', headers: { Host: 'evil.example' } });
+  assert.equal(raw.status, 403, 'non-loopback Host must be rejected');
+  raw = await rawRequest({
+    path: '/api/proxies',
+    headers: { Host: `127.0.0.1:${serverPort}`, Origin: 'http://evil.example' },
+  });
+  assert.equal(raw.status, 403, 'non-loopback Origin must be rejected');
+  raw = await rawRequest({
+    path: '/api/proxies',
+    headers: { Host: `127.0.0.1:${serverPort}`, 'X-Forwarded-For': '203.0.113.9' },
+  });
+  assert.equal(raw.status, 403, 'forwarded requests must be rejected');
+  raw = await rawRequest({
+    path: '/api/proxies',
+    headers: { Host: `127.0.0.1:${serverPort}`, 'Sec-Fetch-Site': 'cross-site' },
+  });
+  assert.equal(raw.status, 403, 'cross-site browser requests must be rejected');
+  raw = await rawRequest({
+    path: '/api/proxies',
+    headers: { Host: `127.0.0.1:${serverPort}`, Origin: 'http://127.0.0.1:8787' },
+  });
+  assert.equal(raw.status, 200, 'loopback origin must be accepted');
+
+  // 8. Production HTTP hardening: JSON-only proxy bodies, body limits,
+  //    generic API 404s, state persistence and security headers.
+  raw = await rawRequest({
+    method: 'POST',
+    path: '/api/proxies/screen/2/rotate',
+    headers: {
+      Host: `127.0.0.1:${serverPort}`,
+      Origin: `http://127.0.0.1:${serverPort}`,
+      'Content-Type': 'text/plain',
+    },
+    body: '{}',
+  });
+  assert.equal(raw.status, 415, 'non-JSON proxy body must be rejected');
+  raw = await rawRequest({
+    method: 'POST',
+    path: '/api/proxies/screen/2/rotate',
+    headers: {
+      Host: `127.0.0.1:${serverPort}`,
+      'Content-Type': 'application/json',
+    },
+    body: '{',
+  });
+  assert.equal(raw.status, 400, 'invalid JSON must be 400');
+  raw = await rawRequest({
+    method: 'POST',
+    path: '/api/proxies/screen/2/rotate',
+    headers: {
+      Host: `127.0.0.1:${serverPort}`,
+      'Content-Type': 'application/json',
+    },
+    body: '{}',
+  });
+  assert.equal(raw.status, 200, raw.text);
+
+  raw = await rawRequest({ path: '/api/health', headers: { Host: `127.0.0.1:${serverPort}` } });
+  assert.equal(raw.status, 200);
+  assert.deepEqual(JSON.parse(raw.text), { ok: true, backend: 'file' });
+  assert.equal(raw.headers['x-content-type-options'], 'nosniff');
+  assert.equal(raw.headers['x-frame-options'], 'SAMEORIGIN');
+  assert.ok(raw.headers['referrer-policy']);
+
+  raw = await rawRequest({ path: '/api/nope', headers: { Host: `127.0.0.1:${serverPort}` } });
+  assert.equal(raw.status, 404);
+  assert.equal(JSON.parse(raw.text).error, 'not found');
+  raw = await rawRequest({ method: 'POST', path: '/', headers: { Host: `127.0.0.1:${serverPort}` } });
+  assert.equal(raw.status, 405);
+  raw = await rawRequest({ path: '/..%2fserver/index.js', headers: { Host: `127.0.0.1:${serverPort}` } });
+  assert.equal(raw.status, 403, 'encoded traversal must be refused');
+  raw = await rawRequest({ path: '/assets/does-not-exist-12345.js', headers: { Host: `127.0.0.1:${serverPort}` } });
+  assert.equal(raw.status, 404, 'missing static asset must be a real 404');
+  raw = await rawRequest({ path: '/a/b/c', headers: { Host: `127.0.0.1:${serverPort}` } });
+  if (raw.status === 200) {
+    assert.match(raw.headers['content-type'] || '', /text\/html/);
+    assert.equal(raw.headers['x-content-type-options'], 'nosniff');
+  } else {
+    // Dist not built in this checkout; the SPA fallback reports 404 text.
+    assert.equal(raw.status, 404);
+  }
+
+  const wall = { videos: ['yt:videoA'], layout: 'auto', screenCount: 1 };
+  res = await call('PUT', '/api/state', wall);
+  assert.equal(res.status, 200);
+  assert.equal(res.json.videos[0], 'yt:videoA');
+  res = await call('GET', '/api/state');
+  assert.equal(res.status, 200);
+  assert.equal(res.json.videos[0], 'yt:videoA');
+  const savedState = JSON.parse(await fs.readFile(stateFile, 'utf8'));
+  assert.equal(savedState.videos[0], 'yt:videoA');
+  res = await call('PUT', '/api/state', ['not', 'an', 'object']);
+  assert.equal(res.status, 400);
+  raw = await rawRequest({
+    method: 'PUT',
+    path: '/api/state',
+    headers: { Host: `127.0.0.1:${serverPort}`, 'Content-Type': 'application/json' },
+    body: '{not json',
+  });
+  assert.equal(raw.status, 400);
+  raw = await rawRequest({
+    method: 'PUT',
+    path: '/api/state',
+    headers: { Host: `127.0.0.1:${serverPort}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ big: 'x'.repeat(70 * 1024) }),
+  });
+  assert.equal(raw.status, 413);
+
+  console.log('screen proxy API tests passed: attach, per-screen bridge, video-change rotation, same-video no-op, cooldown, shared-route isolation, local guards, HTTP hardening, state persistence');
 } catch (error) {
   failed = true;
   console.error(error);

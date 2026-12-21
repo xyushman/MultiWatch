@@ -1,17 +1,37 @@
-# Multiwatch 24/7 loop mode — Node server + proxy bridge + headless Chromium
-# in one container.
+# syntax=docker/dockerfile:1
 #
-# Build:  docker build -t multiwatch-loop .
-# Run:    docker run -d --name multiwatch --init --restart unless-stopped \
-#           -p 8787:8787 -v multiwatch-data:/data \
-#           -e MW_VIDEO='https://youtu.be/<id>' multiwatch-loop
+# Multiwatch production image: Node server + local proxy bridge + headless
+# Chromium for 24/7 loop mode, or web-only mode without a video.
 #
-# The container's own headless Chromium opens the loop URL through the local
-# proxy bridge (127.0.0.1:8899 inside the container), waits for the video to
-# end, calls /api/proxies/cycle to verify fresh proxies and switch exit, and
-# replays the same video. State and the proxy pool persist in /data.
+# Build:
+#   docker build -t multiwatch:latest .
+#
+# Loop mode (kiosk Chromium runs the video through the local bridge):
+#   docker run -d --name multiwatch --restart unless-stopped \
+#     -p 8787:8787 -v multiwatch-data:/data \
+#     -e MW_VIDEO='https://youtu.be/<id>' multiwatch:latest
+#
+# Web wall only (no headless browser):
+#   docker run -d --name multiwatch --restart unless-stopped \
+#     -p 8787:8787 -v multiwatch-data:/data multiwatch:latest
+#
+# The image ships tini as PID 1, runs the server and Chromium as the
+# unprivileged `node` user (the entrypoint only uses root to fix ownership of
+# a mounted /data volume), exposes GET /api/health for healthchecks, and
+# persists state + the proxy pool in /data.
 
-FROM node:22-bookworm-slim
+FROM node:22-bookworm-slim AS build
+
+WORKDIR /app
+
+# Dev dependencies (Vite, Vue plugin) are needed only for the static build.
+COPY package.json package-lock.json ./
+RUN npm ci --no-audit --no-fund
+
+COPY . .
+RUN npm run build
+
+FROM node:22-bookworm-slim AS runtime
 
 ENV DEBIAN_FRONTEND=noninteractive \
     NODE_ENV=production \
@@ -31,30 +51,32 @@ RUN apt-get update \
       curl \
       chromium \
       fonts-liberation \
+      tini \
       util-linux \
- && rm -rf /var/lib/apt/lists/*
+ && rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/*.deb
 
 WORKDIR /app
 
-COPY package.json package-lock.json ./
-# NODE_ENV=production makes `npm ci` skip devDependencies (vite, the Vue
-# plugin), so install with it unset and prune afterwards for the runtime image.
-RUN NODE_ENV=development npm ci --no-audit --no-fund
+# Serve built assets. The server itself has no npm runtime dependencies.
+COPY --from=build /app/dist ./dist
+COPY --from=build /app/package.json ./package.json
+COPY --from=build /app/server ./server
+COPY --from=build /app/deploy/docker-entrypoint.sh ./deploy/docker-entrypoint.sh
+COPY --from=build /app/deploy/loop-url.mjs ./deploy/loop-url.mjs
 
-COPY . .
-RUN npm run build \
- && npm prune --omit=dev \
- && chmod +x deploy/docker-entrypoint.sh \
+RUN chmod 0755 ./deploy/docker-entrypoint.sh ./deploy/loop-url.mjs \
  && mkdir -p /data \
  && chown -R node:node /data
 
-# Starts as root only to take ownership of a mounted /data volume (Docker,
-# Compose and Fly all mount volumes root-owned), then drops to `node` before
-# launching anything. See deploy/docker-entrypoint.sh.
+LABEL org.opencontainers.image.title="multiwatch" \
+      org.opencontainers.image.description="Multi-stream wall and 24/7 YouTube loop mode with a local proxy bridge" \
+      org.opencontainers.image.source="https://github.com/xyushman/MultiWatch"
+
 EXPOSE 8787
 VOLUME ["/data"]
+STOPSIGNAL SIGTERM
 
-HEALTHCHECK --interval=30s --timeout=5s --start-period=25s --retries=3 \
+HEALTHCHECK --interval=30s --timeout=5s --start-period=45s --retries=3 \
   CMD curl -fsS "http://127.0.0.1:${PORT}/api/health" >/dev/null || exit 1
 
-ENTRYPOINT ["/app/deploy/docker-entrypoint.sh"]
+ENTRYPOINT ["tini", "--", "/app/deploy/docker-entrypoint.sh"]

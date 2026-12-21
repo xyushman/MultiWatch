@@ -3,13 +3,18 @@
 //
 // Used by:
 //   * `npm run serve` on your own machine
+//   * the Docker image (kiosk loop mode or web-only mode)
 //   * Railway (connect the repo, build `npm run build`, start `npm run serve`)
 //   * scripts/start-multiwatch.ps1 -ProxyPool (spawns this server for the bridge)
 //
 // Vercel does not use this file; it uses api/state.js instead.
 //
 // The proxy pool API is localhost-only: it stores proxy credentials and
-// forwards traffic, so it must never be exposed on a public host.
+// forwards traffic, so it must never be exposed on a public host. The guard
+// requires a loopback peer, a loopback Host header, a loopback browser Origin,
+// and rejects requests that came through an HTTP reverse proxy (forwarded
+// headers). POST/PUT bodies must be application/json so a cross-origin page
+// cannot fire a simple form/fetch request at the local bridge.
 
 import { createServer } from 'node:http';
 import { promises as fs } from 'node:fs';
@@ -20,11 +25,21 @@ import { handleProxyApi } from './proxy-api.js';
 import { startBridge, stopBridge, flushPool } from './proxy-pool.js';
 
 const PORT = Number(process.env.PORT || 8787);
-// Bind loopback on single-host/VPS installs (HOST=127.0.0.1); default keeps
-// PaaS deployments (Railway) reachable on the injected public interface.
 const HOST = process.env.HOST || '0.0.0.0';
+const BODY_LIMIT_BYTES = 64 * 1024;
+// Opt-in for the Docker case where the browser runs on the host and reaches the
+// container through a loopback-only published port: the container then sees
+// the Docker bridge gateway (a private address), not 127.0.0.1. Loopback Host,
+// Origin and no-forwarded checks still apply, so this is only safe when the
+// container port itself is published to loopback/trusted hosts only.
+const TRUST_PRIVATE_PEERS = /^(1|true|yes|on)$/i.test(process.env.MULTIWATCH_TRUST_PRIVATE_PEERS || '');
 const here = path.dirname(fileURLToPath(import.meta.url));
 const DIST = path.join(here, '..', 'dist');
+
+if (!Number.isInteger(PORT) || PORT < 1 || PORT > 65535) {
+  console.error(`[multiwatch] invalid PORT: ${process.env.PORT}`);
+  process.exit(1);
+}
 
 const MIME = {
   '.html': 'text/html; charset=utf-8',
@@ -34,13 +49,29 @@ const MIME = {
   '.svg': 'image/svg+xml',
   '.png': 'image/png',
   '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
   '.webp': 'image/webp',
   '.ico': 'image/x-icon',
   '.woff': 'font/woff',
   '.woff2': 'font/woff2',
+  '.map': 'application/json; charset=utf-8',
 };
 
+const SECURITY_HEADERS = {
+  'X-Content-Type-Options': 'nosniff',
+  'Referrer-Policy': 'strict-origin-when-cross-origin',
+  'X-Frame-Options': 'SAMEORIGIN',
+  'Permissions-Policy': 'camera=(), microphone=(), geolocation=()',
+};
+
+function applySecurityHeaders(res) {
+  for (const [name, value] of Object.entries(SECURITY_HEADERS)) {
+    res.setHeader(name, value);
+  }
+}
+
 function sendJson(res, status, payload) {
+  if (res.writableEnded) return;
   const body = JSON.stringify(payload);
   res.writeHead(status, {
     'Content-Type': 'application/json; charset=utf-8',
@@ -50,35 +81,67 @@ function sendJson(res, status, payload) {
   res.end(body);
 }
 
-function readBody(req, limitBytes = 64 * 1024) {
+function httpError(statusCode, message) {
+  const error = new Error(message);
+  error.statusCode = statusCode;
+  return error;
+}
+
+function readBody(req, limitBytes = BODY_LIMIT_BYTES) {
   return new Promise((resolve, reject) => {
     let size = 0;
+    let settled = false;
     const chunks = [];
+
+    const fail = (err) => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    };
+
     req.on('data', (chunk) => {
+      if (settled) return;
       size += chunk.length;
       if (size > limitBytes) {
-        reject(new Error('request body too large'));
-        req.destroy();
+        // Drain the rest so the 413 response can still be written, then stop.
+        req.resume();
+        fail(httpError(413, 'request body too large'));
         return;
       }
       chunks.push(chunk);
     });
     req.on('end', () => {
+      if (settled) return;
+      settled = true;
       const raw = Buffer.concat(chunks).toString('utf8');
       if (!raw) return resolve(null);
       try {
         resolve(JSON.parse(raw));
       } catch {
-        reject(new Error('body is not valid JSON'));
+        reject(httpError(400, 'body is not valid JSON'));
       }
     });
-    req.on('error', reject);
+    req.on('aborted', () => fail(httpError(400, 'request aborted')));
+    req.on('error', (err) => fail(err));
   });
 }
 
+function decodePathname(pathname) {
+  try {
+    const decoded = decodeURIComponent(pathname);
+    if (decoded.includes('\0')) return null;
+    return decoded;
+  } catch {
+    return null;
+  }
+}
+
 async function serveStatic(req, res, pathname) {
+  const decoded = decodePathname(pathname);
+  if (decoded === null) return sendJson(res, 400, { error: 'bad path' });
+
   // Resolve inside DIST and refuse anything that escapes it.
-  const safePath = pathname === '/' ? '/index.html' : pathname;
+  const safePath = decoded === '/' ? '/index.html' : decoded;
   const distRoot = path.resolve(DIST);
   const target = path.resolve(distRoot, `.${safePath}`);
   const relative = path.relative(distRoot, target);
@@ -87,12 +150,21 @@ async function serveStatic(req, res, pathname) {
   }
 
   let filePath = target;
+  let found = true;
   try {
     const stat = await fs.stat(filePath);
     if (stat.isDirectory()) filePath = path.join(filePath, 'index.html');
   } catch {
-    // Unknown path: fall back to the SPA entry point.
+    found = false;
+    // Unknown extension-less paths are client-side routes: serve the SPA
+    // entry. Missing assets/files stay a real 404 instead of HTML.
     filePath = path.join(DIST, 'index.html');
+  }
+
+  if (!found && path.extname(safePath) !== '') {
+    res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+    res.end('Not found.');
+    return;
   }
 
   let data;
@@ -115,26 +187,114 @@ async function serveStatic(req, res, pathname) {
   res.end(req.method === 'HEAD' ? undefined : data);
 }
 
+function isLoopbackHostname(hostname) {
+  const host = String(hostname || '').toLowerCase().replace(/^\[|\]$/g, '');
+  if (host === 'localhost' || host === '::1') return true;
+  // 127.0.0.0/8 is all loopback.
+  return /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host)
+    && host.split('.').every((part) => Number(part) >= 0 && Number(part) <= 255);
+}
+
+function hostnameFromHostHeader(hostHeader) {
+  const host = String(hostHeader || '').toLowerCase();
+  if (!host) return '';
+  if (host.startsWith('[')) {
+    const end = host.indexOf(']');
+    return end === -1 ? host : host.slice(1, end);
+  }
+  return host.replace(/:\d+$/, '');
+}
+
+function isPrivatePeerAddress(address) {
+  const raw = String(address || '').toLowerCase().replace(/^::ffff:/, '');
+  const ipv4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(raw);
+  if (ipv4) {
+    const [a, b] = [Number(ipv4[1]), Number(ipv4[2])];
+    if (a === 10) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    return false;
+  }
+  return /^(fc|fd)[0-9a-f]{2}:/.test(raw);
+}
+
 // The proxy pool stores credentials and opens tunnels, so only accept
 // requests that both come from loopback and carry a loopback Host header
 // (the Host check blocks DNS-rebinding pages from reaching 127.0.0.1).
+// Browser requests from a non-loopback page are rejected via Origin /
+// Sec-Fetch-Site, and forwarded requests are rejected so a reverse proxy in
+// front of the container cannot accidentally expose the pool.
 function isLocalRequest(req) {
   const address = req.socket.remoteAddress || '';
-  const fromLoopback = address === '127.0.0.1' || address === '::1' || address === '::ffff:127.0.0.1';
-  if (!fromLoopback) return false;
-  const host = String(req.headers.host || '').toLowerCase();
-  const hostname = host.replace(/:\d+$/, '').replace(/^\[|\]$/g, '');
-  return hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '::1';
+  const fromLoopback = address === '127.0.0.1'
+    || address === '::1'
+    || address === '::ffff:127.0.0.1'
+    || isLoopbackHostname(address);
+  const fromTrustedGateway = !fromLoopback
+    && TRUST_PRIVATE_PEERS
+    && isPrivatePeerAddress(address);
+  if (!fromLoopback && !fromTrustedGateway) return false;
+
+  if (!isLoopbackHostname(hostnameFromHostHeader(req.headers.host))) return false;
+
+  if (req.headers['x-forwarded-for']
+    || req.headers['x-forwarded-host']
+    || req.headers['x-forwarded-proto']
+    || req.headers['x-real-ip']
+    || req.headers.forwarded) {
+    return false;
+  }
+
+  const origin = req.headers.origin;
+  if (origin) {
+    let parsed;
+    try {
+      parsed = new URL(String(origin));
+    } catch {
+      return false;
+    }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+    if (!isLoopbackHostname(parsed.hostname)) return false;
+  }
+
+  const site = String(req.headers['sec-fetch-site'] || '').toLowerCase();
+  if (site && site !== 'same-origin' && site !== 'none') return false;
+
+  return true;
+}
+
+function hasRequestBody(req) {
+  if (req.headers['transfer-encoding']) return true;
+  const length = Number(req.headers['content-length'] || 0);
+  return Number.isFinite(length) && length > 0;
+}
+
+function isJsonContentType(req) {
+  const raw = String(req.headers['content-type'] || '');
+  const type = raw.split(';')[0].trim().toLowerCase();
+  return type === 'application/json' || (type.startsWith('application/') && type.endsWith('+json'));
 }
 
 const server = createServer(async (req, res) => {
-  const url = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
-  const { pathname } = url;
+  applySecurityHeaders(res);
 
   try {
+    let url;
+    try {
+      url = new URL(req.url || '/', 'http://localhost');
+    } catch {
+      return sendJson(res, 400, { error: 'bad request' });
+    }
+    const { pathname } = url;
+
     if (pathname === '/api/proxies' || pathname.startsWith('/api/proxies/')) {
       if (!isLocalRequest(req)) {
         return sendJson(res, 403, { error: 'proxy pool is managed from localhost only' });
+      }
+      if ((req.method === 'POST' || req.method === 'PUT')
+        && hasRequestBody(req)
+        && !isJsonContentType(req)) {
+        return sendJson(res, 415, { error: 'Content-Type must be application/json' });
       }
       return await handleProxyApi(req, res, url, { sendJson, readBody });
     }
@@ -145,6 +305,9 @@ const server = createServer(async (req, res) => {
         return sendJson(res, 200, state ?? { empty: true });
       }
       if (req.method === 'PUT' || req.method === 'POST') {
+        if (hasRequestBody(req) && Number(req.headers['content-length'] || 0) > BODY_LIMIT_BYTES) {
+          return sendJson(res, 413, { error: 'request body too large' });
+        }
         const body = await readBody(req);
         if (!body || typeof body !== 'object' || Array.isArray(body)) {
           return sendJson(res, 400, { error: 'body must be a JSON object' });
@@ -157,17 +320,52 @@ const server = createServer(async (req, res) => {
     }
 
     if (pathname === '/api/health') {
+      if (req.method !== 'GET' && req.method !== 'HEAD') {
+        res.setHeader('Allow', 'GET, HEAD');
+        return sendJson(res, 405, { error: 'method not allowed' });
+      }
       return sendJson(res, 200, { ok: true, backend });
+    }
+
+    if (pathname === '/api' || pathname.startsWith('/api/')) {
+      return sendJson(res, 404, { error: 'not found' });
     }
 
     if (req.method !== 'GET' && req.method !== 'HEAD') {
       return sendJson(res, 405, { error: 'method not allowed' });
     }
 
-    return serveStatic(req, res, pathname);
+    return await serveStatic(req, res, pathname);
   } catch (error) {
-    return sendJson(res, 500, { error: String(error?.message || error) });
+    const status = Number.isInteger(error?.statusCode) ? error.statusCode : 500;
+    if (status >= 500) {
+      console.error('[multiwatch] request failed:', error);
+    }
+    if (res.headersSent) {
+      try { res.destroy(); } catch { /* already closed */ }
+      return;
+    }
+    const message = status >= 500 ? 'internal server error' : String(error?.message || error);
+    return sendJson(res, status, { error: message });
   }
+});
+
+// Keep slow or idle clients from occupying sockets indefinitely.
+server.headersTimeout = 20_000;
+server.requestTimeout = 30_000;
+server.keepAliveTimeout = 5_000;
+server.maxHeadersCount = 100;
+server.on('clientError', (error, socket) => {
+  if (socket.writable && !socket.destroyed) {
+    socket.end('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n');
+  } else {
+    try { socket.destroy(); } catch { /* already closed */ }
+  }
+});
+
+server.on('error', (error) => {
+  console.error(`[multiwatch] server error on ${HOST}:${PORT}: ${error?.message || error}`);
+  process.exit(1);
 });
 
 server.listen(PORT, HOST, () => {
@@ -183,16 +381,57 @@ server.listen(PORT, HOST, () => {
   });
 });
 
-async function shutdown(signal) {
-  process.exitCode = 0;
+let shuttingDown = false;
+
+async function shutdown(signal, exitCode = 0) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  process.exitCode = exitCode;
+
+  // Hard stop so an orchestrator's SIGKILL is never the thing that ends us.
+  const force = setTimeout(() => process.exit(exitCode), 8000);
+
+  await new Promise((resolve) => {
+    let settled = false;
+    const done = () => {
+      if (settled) return;
+      settled = true;
+      resolve();
+    };
+    try {
+      server.close(done);
+    } catch {
+      done();
+    }
+    server.closeIdleConnections?.();
+    const kill = setTimeout(() => server.closeAllConnections?.(), 500);
+    kill.unref?.();
+    const fallback = setTimeout(done, 2500);
+    fallback.unref?.();
+  });
+
   try {
     await stopBridge();
   } catch { /* already closed */ }
   try {
     await flushPool();
   } catch { /* nothing to write */ }
+
+  clearTimeout(force);
   console.log(`Multiwatch stopped (${signal}).`);
-  process.exit(0);
+  process.exit(exitCode);
 }
-process.once('SIGINT', () => { shutdown('SIGINT'); });
-process.once('SIGTERM', () => { shutdown('SIGTERM'); });
+
+function fatal(kind, error) {
+  if (shuttingDown) {
+    console.error(`[multiwatch] ${kind} during shutdown:`, error);
+    return;
+  }
+  console.error(`[multiwatch] ${kind}:`, error);
+  shutdown(kind, 1);
+}
+
+process.on('SIGINT', () => { shutdown('SIGINT', 0); });
+process.on('SIGTERM', () => { shutdown('SIGTERM', 0); });
+process.on('uncaughtException', (error) => fatal('uncaughtException', error));
+process.on('unhandledRejection', (reason) => fatal('unhandledRejection', reason));
