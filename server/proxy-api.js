@@ -12,6 +12,11 @@ import {
   startHarvest,
   raceTorCircuits,
   cycleProxies,
+  cycleScreenEgress,
+  rotateScreenEgress,
+  selectScreenEgress,
+  attachScreen,
+  signalScreenVideoChange,
 } from './proxy-pool.js';
 
 async function jsonBody(req, readBody) {
@@ -136,6 +141,71 @@ export async function handleProxyApi(req, res, url, { sendJson, readBody }) {
       }
       await raceTorCircuits();
       return sendJson(res, 200, await getSnapshot());
+    }
+
+    // ── /api/proxies/screen/:screen/:action ───────────────────────────────
+    // Per-screen proxies, screen numbers are 1..60 (same numbering as the UI
+    // and `?screen=N` launch URL). `attach` is sent when a dedicated window
+    // opens (starts its private bridge, gives it a proxy, seeds the video key
+    // without rotating). `change` is sent when that window's video changes:
+    // the same videoKey is a no-op (no reload/rotation loops, no view spam),
+    // a new key rotates only this screen's proxy. `select` pins an entry or
+    // direct/Tor, `rotate` moves to another usable proxy, `cycle` verifies
+    // fresh free proxies without touching the shared wall route, then rotates.
+    if (parts.length === 3 && parts[0] === 'screen') {
+      const action = parts[2];
+      if (!['attach', 'change', 'select', 'rotate', 'cycle'].includes(action)) {
+        return sendJson(res, 404, { error: 'unknown screen action' });
+      }
+      if (method !== 'POST') {
+        allow(res, 'POST');
+        return sendJson(res, 405, { error: 'method not allowed' });
+      }
+      const screen = Number(parts[1]);
+      if (!Number.isInteger(screen) || screen < 1 || screen > 60) {
+        return sendJson(res, 400, { error: 'screen must be 1..60' });
+      }
+      const index = screen - 1;
+      const body = await jsonBody(req, readBody);
+      if (action === 'attach') {
+        if (body.videoKey !== undefined && body.videoKey !== null && typeof body.videoKey !== 'string') {
+          return sendJson(res, 400, { error: 'videoKey must be a string' });
+        }
+        const attach = await attachScreen(index, { videoKey: body.videoKey ?? null });
+        const snapshot = await getSnapshot();
+        return sendJson(res, 200, { ...snapshot, attach });
+      }
+      if (action === 'change') {
+        if (typeof body.videoKey !== 'string' || !body.videoKey.trim()) {
+          return sendJson(res, 400, { error: 'videoKey is required' });
+        }
+        const count = Number.isFinite(Number(body.count)) ? Number(body.count) : undefined;
+        const change = await signalScreenVideoChange(index, {
+          videoKey: body.videoKey,
+          mode: body.mode === 'cycle' ? 'cycle' : 'rotate',
+          count,
+        });
+        const snapshot = await getSnapshot();
+        return sendJson(res, 200, { ...snapshot, change });
+      }
+      if (action === 'select') {
+        if (body.id !== null && body.id !== undefined && typeof body.id !== 'string') {
+          return sendJson(res, 400, { error: 'id must be a string' });
+        }
+        return sendJson(res, 200, await selectScreenEgress(index, body.id ?? null));
+      }
+      if (action === 'rotate') {
+        const rotation = await rotateScreenEgress(index, {
+          reason: typeof body.reason === 'string' ? body.reason : 'video-change',
+          excludeExitIp: typeof body.excludeExitIp === 'string' ? body.excludeExitIp : null,
+        });
+        const snapshot = await getSnapshot();
+        return sendJson(res, 200, { ...snapshot, rotation });
+      }
+      const count = Number.isFinite(Number(body.count)) ? Number(body.count) : 15;
+      const screenCycle = await cycleScreenEgress(index, { count });
+      const snapshot = await getSnapshot();
+      return sendJson(res, 200, { ...snapshot, screenCycle });
     }
 
     // ── /api/proxies/:id/test ─────────────────────────────────────────────

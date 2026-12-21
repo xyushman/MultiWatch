@@ -59,6 +59,12 @@ Watch several YouTube, Twitch, and Kick streams side by side in one grid.
   auto-harvested free exits, your own pasted proxies (with `user:pass`), a
   WARP → custom-proxy chain and stream-isolated Tor circuits. Every browser
   connection is forwarded through the local bridge (`127.0.0.1:8899`).
+- **Per-screen proxies.** `-ProxyPool -ScreenWindows -Screens N` opens one
+  browser window per screen, each with `?screen=N`, its own bridge port
+  (`8900 + N - 1`) and its own pool proxy. When that window's video changes the
+  server rotates only that screen's proxy (never the shared route or other
+  screens). Same-video reloads and rapid flips are guarded, so watch time and
+  view counts are not spammed by reload loops.
 - **Layouts.** Auto, Focus, Rows, and Columns. Auto follows the screen count;
   the other presets override it.
 - **Themes.** Dark and light.
@@ -137,9 +143,11 @@ it is throttling background apps.
 
 ### Routing through a proxy
 
-Only the whole browser can be proxied — a page cannot proxy a cross-origin
-iframe, and there is no per-screen proxy setting that would work. The launcher
-takes one proxy for everything:
+Only the whole browser window can be given a `--proxy-server` — a page cannot
+proxy a cross-origin iframe. The launcher takes one proxy for everything (per
+*panel* proxies inside a single window are not possible; per *window* proxies
+come from the local pool, see
+[Per-screen proxies](#per-screen-proxies-one-window-per-screen)):
 
 ```powershell
 npm run wall -- -ProxyList .\scripts\proxies.example.txt        # pick one from a file
@@ -189,8 +197,11 @@ local CONNECT proxy was picked out of a list containing a dead entry, with its
 exit IP and country confirmed. The free list simply has nothing alive. For a
 wall that has to stay up, pass `-Proxy`/`-ProxyList` with a paid endpoint.
 
-Per-screen proxy rotation is deliberately not implemented: it cannot be done
-from a browser page, and rotating proxies per viewer is view manipulation.
+Per-screen proxies are supported through the local pool: run one browser window
+per screen (`scripts/start-multiwatch.ps1 -ProxyPool -ScreenWindows -Screens N`),
+each on its own local bridge port and its own pool entry. See
+[Per-screen proxies](#per-screen-proxies-one-window-per-screen). Rotating proxies
+per *viewer* (each viewer of a shared page) is still not a feature.
 
 ### Proxy pool (local bridge)
 
@@ -244,6 +255,11 @@ with `warp-cli mode proxy` (default `:40000`), or use the portable
 | POST | `/api/proxies/select` | `{ "id": "<entryId>" \| "tor" \| "direct" }` |
 | POST | `/api/proxies/rotate` | Advance to the next working route |
 | POST | `/api/proxies/cycle` | Loop mode: `{ "count": 15 }` verify fresh live free proxies, replace auto-free entries, switch to a different exit |
+| POST | `/api/proxies/screen/:n/attach` | Screen window `n` (1–60): `{ "videoKey" }` — starts bridge port `8900+n-1`, assigns a proxy, seeds the video key without rotating |
+| POST | `/api/proxies/screen/:n/change` | `{ "videoKey", "mode"?: "rotate"\|"cycle", "count"? }` — rotates **only screen n's** proxy when its video changes; same key / cooldown returns `rotated: false` |
+| POST | `/api/proxies/screen/:n/select` | `{ "id": "<entryId>" \| "direct" \| "tor" }` — pin one screen's route |
+| POST | `/api/proxies/screen/:n/rotate` | Move one screen to another usable proxy now |
+| POST | `/api/proxies/screen/:n/cycle` | Verify fresh free proxies (shared wall route untouched), then rotate one screen |
 | POST | `/api/proxies/harvest` | Start a harvest (`{ "wait": true }` to block) |
 | POST | `/api/proxies/tor/race` | Race 4 new isolated Tor circuits |
 | POST | `/api/proxies/settings` | `{ autoHarvest, autoSwitch, warpForCustom }` |
@@ -257,6 +273,58 @@ Public free proxies are slow, short-lived, and often dead; the verifier removes
 dead ones rather than routing through them. The harvest and the regular
 `-ProxyCountry` launcher path rely on the same public list. For a wall that must
 stay up, add a paid proxy or your own WARP chain instead.
+
+### Per-screen proxies (one window per screen)
+
+A single browser window has one `--proxy-server`, so per-screen routing means
+one browser window per screen. Each window opens `?screen=N` (1–60) and is
+launched with its own bridge port `http://127.0.0.1:(8900 + N - 1)` and its own
+browser profile:
+
+```powershell
+.\scripts\start-multiwatch.ps1 -ProxyPool -ScreenWindows -Screens 3
+# or with the video baked into each window URL:
+.\scripts\start-multiwatch.ps1 -ProxyPool -ScreenWindows -Screens 1 -Video 'https://youtu.be/<id>'
+```
+
+Each window's URL is the app URL plus `screen=N` (and `v=yt:<id>&screens=1`
+when launched with `-Video`), e.g. `http://localhost:8787/?screen=3` or
+`http://localhost:8787/?v=yt:<id>&screens=1&screen=3&loop=1`. The page signals
+the server (same-origin `/api/proxies/...`):
+
+1. **Attach** — `POST /api/proxies/screen/N/attach { videoKey }`. The server
+   starts that screen's private bridge on `8900 + N - 1` (lazily, so a 1-window
+   deployment is not opening 60 ports), gives the screen its own pool proxy
+   (preferring one no other screen uses), and seeds the current video key
+   **without rotating**. If the server already knows a different key (the old
+   video was showing when the server last heard from this screen), it returns
+   the old key so the client's normal change signal performs the rotation.
+2. **Change** — `POST /api/proxies/screen/N/change { videoKey }`. Sent only
+   when the source actually changes. The server rotates **only that screen's**
+   proxy, cuts only that screen's open CONNECT tunnels so its next request uses
+   the new exit, and never touches the shared wall route or other screens.
+   Response field `assignment` / `change.to.exitIp` tells the window its new
+   route; the iframe is held behind a "Switching proxy…" gate until then and
+   mounts the new video once, through the new proxy.
+3. **Failure/limits** — same `videoKey` is a no-op; each screen has a
+   `MULTIWATCH_SCREEN_CHANGE_COOLDOWN_MS` rate guard (default 5 s); a pinned
+   `direct`/`tor` screen stays pinned; if the pool is unreachable the window
+   plays the video directly instead of blocking. The entry for screen N in the
+   pool snapshot (`screens.list[]`) shows its current entry, exit IP, bridge
+   port and the last signal (`signal.lastChangeAt` / `lastReason`).
+
+**Watch-time / view-spam guard.** Rotating a proxy normally forces a fresh
+player load; doing that on a reload, timer tick, iframe remount or duplicate
+signal would inflate views/watch time. The client only signals a rotation on a
+real source change (comparing `type:subtype:sourceId`), and the server refuses
+to rotate twice for the same key or more than once per cooldown window. In a
+dedicated single-video screen window the stream-rotation timer is disabled (a
+`?loop=1` screen cycles on video end exactly once via
+`/api/proxies/screen/N/cycle`), so a 24/7 replay does not churn proxies or views.
+
+Per-screen state persists in `data/proxy-pool.json` (`screens`,
+`screenSignals`). The main wall's single bridge on `:8899` and its shared route
+are unchanged.
 
 ## 24/7 loop mode
 
@@ -319,6 +387,35 @@ loop URL locally:
 node deploy/loop-url.mjs 'https://youtu.be/<id>' --proxies 15 --retry 15
 ```
 
+### Docker, Fly.io and Lightning AI
+
+The repo also ships a container image (Node server + proxy bridge + headless
+Chromium in one process tree), so loop mode can run anywhere Docker runs:
+
+```bash
+docker build -t multiwatch-loop .
+docker run -d --name multiwatch --init --restart unless-stopped \
+  -p 8787:8787 -v multiwatch-data:/data \
+  -e MW_VIDEO='https://youtu.be/<id>' multiwatch-loop
+```
+
+`MW_VIDEO` accepts a YouTube URL, `youtu.be` link, or bare ID; `MW_PROXIES`
+(default 15) and `MW_RETRY` (default 15) set the cycle. State and the proxy pool
+live in `/data`. The entrypoint takes ownership of a root-mounted volume, drops
+to `node`, starts the server, waits for `/api/health`, and supervises Chromium.
+Compose: `docker compose -f deploy/docker-compose.yml up -d --build`.
+
+- **Fly.io** — `fly.toml` deploys one always-on 2 GB Machine with a `/data`
+  volume and a health check. Works, but is not free: ≈ $13.6/month after the
+  $5 Free-plan allowance. See [deploy/fly.md](deploy/fly.md).
+- **Lightning AI** — free CPU Studio, 16 GB RAM, no card, but it restarts every
+  4 hours. `deploy/lightning/start-wall.sh` rebuilds or reloads the saved image
+  and `deploy/lightning/on_start.sh` relaunches the wall on every Studio start.
+  See [deploy/lightning.md](deploy/lightning.md).
+- **Oracle Cloud Always Free** — the only permanent free VM that meets the bar.
+  Signup-to-running guide, keep-it-free rules and the idle-reclamation guard:
+  [deploy/oracle-free.md](deploy/oracle-free.md).
+
 ## Shared state (24/7)
 
 Optional. Keeps the current wall on a server so it survives reboots and follows
@@ -379,6 +476,7 @@ Production build and preview:
 npm run build
 npx vite preview --port 4173 --host 127.0.0.1
 npm run test:proxy   # self-contained proxy wire/pool/bridge test (no internet)
+npm run test:screen  # per-screen proxy API test over a temporary local server
 ```
 
 ## Structure
@@ -391,7 +489,9 @@ npm run test:proxy   # self-contained proxy wire/pool/bridge test (no internet)
 - `src/composables/useRotation.js` - timed player refresh / gateway templates
 - `src/composables/useLoopMode.js` - 24/7 end-of-video detection + proxy cycle + replay
 - `src/composables/useProxyPool.js` - client for the local proxy pool API
+- `src/composables/useScreenProxy.js` - `?screen=N` attach/change signaling + watch-time guard
 - `src/components/LoopStatus.vue` - loop mode status pill and event log
+- `src/components/ScreenProxyStatus.vue` - per-screen proxy pill (screen windows only)
 - `src/components/ProxyPoolModal.vue` - proxy pool settings (pool, WARP, Tor, harvest)
 - `server/store.js` - state storage (Upstash REST or a JSON file)
 - `server/index.js` - static server + `/api/state` + local `/api/proxies` + bridge
@@ -399,13 +499,23 @@ npm run test:proxy   # self-contained proxy wire/pool/bridge test (no internet)
 - `server/proxy-pool.js` - pool state, verification, harvest, cycle, Tor race, bridge
 - `server/proxy-api.js` - local-only `/api/proxies` routes
 - `api/state.js` - the same endpoint as a Vercel serverless function
-- `scripts/start-multiwatch.ps1` - launcher: no throttling, no sleep, proxy, `-ProxyPool`
+- `scripts/start-multiwatch.ps1` - launcher: no throttling, no sleep, proxy, `-ProxyPool`, `-ScreenWindows`
 - `scripts/test-proxy-pool.mjs` - self-contained pool test with local mock proxies
+- `scripts/test-screen-api.mjs` - per-screen proxy API + guard test (temporary local server)
 - `deploy/loop-url.mjs` - builds the loop-mode launch URL from a YouTube URL/ID
 - `deploy/run-kiosk.sh` - headless/Xvfb Chromium launcher through the bridge
 - `deploy/vps-loop.sh` - VPS installer: Node/Chromium, build, env, systemd units
 - `deploy/systemd/` - `multiwatch.service` and `multiwatch-kiosk.service` templates
 - `deploy/altare.md` - VPS runbook (sync, install, verify, operate, troubleshoot)
+- `deploy/oracle-free.md` - Oracle Always Free: signup, shape, keep-it-free rules, idle guard
+- `deploy/lightning.md` - Lightning AI Studio: Docker build/save/reload across 4-hour restarts
+- `deploy/fly.md` - Fly.io costs, deploy, verify and caveats
+- `deploy/free-host.md` - free-host recommendation and what does not fit
+- `deploy/free-hosts-catalog.md` - every free host class, checked and ranked
+- `deploy/docker-entrypoint.sh` - container entrypoint (volume ownership, server, Chromium supervision)
+- `deploy/docker-compose.yml` - Compose service with a named data volume
+- `deploy/lightning/` - `on_start.sh` Studio hook and `start-wall.sh` image manager
+- `Dockerfile` / `.dockerignore` / `fly.toml` - container image and Fly.io app config
 - `src/components/ScreenSetup.vue` - first-run and custom screen count
 - `src/components/AppSettings.vue` - always active, screens, mirror, rotation, loop mode, proxy pool
 - `src/components/VideoGrid.vue` - grid and empty screen slots

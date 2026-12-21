@@ -1,4 +1,5 @@
 import { computed, ref, watch } from 'vue';
+import { getScreenNumber } from './useScreenProxy.js';
 
 /**
  * 24/7 loop mode.
@@ -137,12 +138,16 @@ function evaluateTarget() {
 }
 
 async function callCycle() {
+  const screen = getScreenNumber();
+  const endpoint = screen
+    ? `/api/proxies/screen/${screen}/cycle`
+    : '/api/proxies/cycle';
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 90000);
   try {
     let response;
     try {
-      response = await fetch('/api/proxies/cycle', {
+      response = await fetch(endpoint, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ count: proxyCount.value }),
@@ -158,10 +163,11 @@ async function callCycle() {
     if (!response.ok) {
       throw new Error(data?.error || `Proxy switch failed (HTTP ${response.status}).`);
     }
-    if (!data?.cycle || data.cycle.ok !== true) {
-      throw new Error(data?.cycle?.error || 'No working free proxies were verified.');
+    const result = screen ? data?.screenCycle : data?.cycle;
+    if (!result || result.ok !== true) {
+      throw new Error(result?.error || 'No working free proxies were verified.');
     }
-    return data.cycle;
+    return result;
   } finally {
     clearTimeout(timer);
   }
@@ -195,7 +201,7 @@ async function startCycle(trigger = 'ended') {
 
   running = true;
   phase.value = 'cycling';
-  detail.value = `Verifying ${proxyCount.value} fresh proxies and switching exit…`;
+  detail.value = `Verifying ${proxyCount.value} fresh proxies and switching ${getScreenNumber() ? `screen ${getScreenNumber()}'s` : ''} exit…`;
   if (trigger === 'ended') {
     pushLog('Video ended — fetching fresh verified proxies…');
   } else {
@@ -354,14 +360,20 @@ export function initLoopMode(store) {
   initialized = true;
   storeRef = store;
 
-  // URL overrides (for VPS launch links) win over saved config.
+  // URL overrides (for VPS launch links) win over saved config. In a
+  // `?screen=N` window the URL is authoritative: don't overwrite the shared
+  // localStorage config from a dedicated screen window.
+  const screenWindow = getScreenNumber() !== null;
   const overrides = readUrlOverrides();
   if (overrides.enabled !== undefined) enabled.value = overrides.enabled;
   if (overrides.proxyCount !== undefined) proxyCount.value = overrides.proxyCount;
   if (overrides.retrySeconds !== undefined) retrySeconds.value = overrides.retrySeconds;
-  persistConfig({ enabled: enabled.value, proxyCount: proxyCount.value, retrySeconds: retrySeconds.value });
+  if (!screenWindow) {
+    persistConfig({ enabled: enabled.value, proxyCount: proxyCount.value, retrySeconds: retrySeconds.value });
+  }
 
   watch([enabled, proxyCount, retrySeconds], () => {
+    if (screenWindow) return;
     persistConfig({ enabled: enabled.value, proxyCount: proxyCount.value, retrySeconds: retrySeconds.value });
   });
 

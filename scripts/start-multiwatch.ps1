@@ -88,6 +88,19 @@ param(
   # Requires Cloudflare WARP installed (`winget install Cloudflare.Warp`).
   [switch] $Warp,
 
+  # One browser window per screen, each on its own proxy port
+  # (http://127.0.0.1:8900 + N - 1) and its own browser profile. The window
+  # opens `?screen=N`; the server gives that screen its own pool proxy and
+  # rotates it when the window's video changes. Requires -ProxyPool.
+  [switch] $ScreenWindows,
+
+  # How many screen windows -ScreenWindows opens (1..60).
+  [int] $Screens = 1,
+
+  # Optional video for -ScreenWindows: a YouTube URL or ID. Each window gets
+  # `v=yt:ID&screens=1` plus its `screen=N`.
+  [string] $Video = '',
+
   # Use the local Proxy Pool + bridge: starts the bundled server when needed
   # (`npm run serve`), lets the pool auto-harvest / verify free proxies (or use
   # proxies you saved in the UI), then points the whole browser at the bridge
@@ -590,6 +603,119 @@ switch ($Browser) {
 
 if (-not $found) {
   throw 'Could not find Chrome or Edge. Install one, or pass -Browser chrome|edge.'
+}
+
+function Add-ScreenQuery {
+  param([string] $Base, [hashtable] $Params)
+  $pairs = @()
+  foreach ($key in ($Params.Keys | Sort-Object)) {
+    if ($null -eq $Params[$key] -or '' -eq [string]$Params[$key]) { continue }
+    $pairs += "$key=$([uri]::EscapeDataString([string]$Params[$key]))"
+  }
+  if (-not $pairs.Count) { return $Base }
+  $sep = '?'
+  if ($Base.Contains('?')) { $sep = '&' }
+  return "$Base$sep$($pairs -join '&')"
+}
+
+function Get-YouTubeVideoId {
+  param([string] $Value)
+  $v = $Value.Trim()
+  if (-not $v) { return $null }
+  if ($v -match '^yt:(.+)$') { return $Matches[1] }
+  if ($v -match '^[A-Za-z0-9_-]{6,20}$') { return $v }
+  try {
+    $u = [uri]$v
+    $hostName = $u.Host.ToLowerInvariant()
+    if ($hostName -eq 'youtu.be') {
+      $id = $u.AbsolutePath.Trim('/').Split('/')[0]
+      if ($id -match '^[A-Za-z0-9_-]{6,20}$') { return $id }
+      return $null
+    }
+    if ($hostName -eq 'youtube.com' -or $hostName.EndsWith('.youtube.com') -or
+        $hostName -eq 'youtube-nocookie.com' -or $hostName.EndsWith('.youtube-nocookie.com')) {
+      if ($u.Query -match '[?&]v=([A-Za-z0-9_-]{6,20})') { return $Matches[1] }
+      $parts = $u.AbsolutePath.Trim('/').Split('/')
+      if ($parts.Length -ge 2 -and @('shorts', 'embed', 'live', 'v') -contains $parts[0]) {
+        if ($parts[1] -match '^[A-Za-z0-9_-]{6,20}$') { return $parts[1] }
+      }
+    }
+  } catch { }
+  return $null
+}
+
+if ($ScreenWindows) {
+  if (-not $ProxyPool) {
+    throw '-ScreenWindows needs -ProxyPool: per-screen proxy bridges come from the local pool server.'
+  }
+  $screenCount = [Math]::Max(1, [Math]::Min(60, $Screens))
+  $screenBase = 8900
+  if ($env:MULTIWATCH_SCREEN_BRIDGE_BASE) {
+    $parsedBase = 0
+    if ([int]::TryParse($env:MULTIWATCH_SCREEN_BRIDGE_BASE, [ref]$parsedBase) -and $parsedBase -gt 1024) {
+      $screenBase = $parsedBase
+    }
+  }
+
+  $videoQuery = @{}
+  if ($Video) {
+    $videoId = Get-YouTubeVideoId -Value $Video
+    if (-not $videoId) { throw "Could not read a YouTube video ID from -Video '$Video'." }
+    $videoQuery['v'] = "yt:$videoId"
+    $videoQuery['screens'] = '1'
+  }
+
+  if (-not $AllowSleep) { Set-SleepBlocked -Blocked $true }
+  $screenProcs = @()
+  $launched = @()
+
+  try {
+    for ($n = 1; $n -le $screenCount; $n++) {
+      $screenProfile = Join-Path $env:LOCALAPPDATA "Multiwatch\browser-profiles\screen-$n"
+      New-Item -ItemType Directory -Force -Path $screenProfile | Out-Null
+      $query = @{ screen = "$n" }
+      foreach ($k in $videoQuery.Keys) { $query[$k] = $videoQuery[$k] }
+      $screenUrl = Add-ScreenQuery -Base $Url -Params $query
+      $bridgePortN = $screenBase + $n - 1
+
+      $screenArgs = @(
+        "--user-data-dir=$screenProfile",
+        "--app=$screenUrl",
+        "--proxy-server=http://127.0.0.1:$bridgePortN",
+        '--start-maximized',
+        '--disable-background-timer-throttling',
+        '--disable-backgrounding-occluded-windows',
+        '--disable-renderer-backgrounding',
+        '--disable-background-media-suspend',
+        '--disable-features=CalculateNativeWinOcclusion,WebContentsOcclusion,MemorySaverModeSavings,HighEfficiencyModeAvailable,AutomaticTabDiscarding,IntensiveWakeUpThrottling,UseEcoQoSForBackgroundProcess',
+        '--autoplay-policy=no-user-gesture-required',
+        '--no-first-run',
+        '--no-default-browser-check'
+      )
+      $procN = Start-Process -FilePath $found.Path -ArgumentList $screenArgs -PassThru
+      $screenProcs += $procN
+      $launched += [pscustomobject]@{ Screen = $n; Url = $screenUrl; Port = $bridgePortN; Process = $procN }
+      Write-Host "Screen $n -> $screenUrl (proxy bridge 127.0.0.1:$bridgePortN)" -ForegroundColor Cyan
+    }
+
+    Write-Host 'Per-screen proxy windows are running. Close the windows (or press Ctrl+C) to stop.' -ForegroundColor Green
+    Write-Host 'Each window owns ?screen=N and rotates only its own proxy when its video changes.' -ForegroundColor DarkGray
+
+    while ($true) {
+      $alive = @($screenProcs | Where-Object { -not $_.HasExited })
+      if (-not $alive.Count) { break }
+      if (-not $AllowSleep) { Set-SleepBlocked -Blocked $true }
+      Start-Sleep -Seconds 30
+    }
+  } finally {
+    Set-SleepBlocked -Blocked $false
+    Write-Host 'Sleep control released.' -ForegroundColor DarkGray
+    if ($poolServerProc -and -not $poolServerProc.HasExited) {
+      try { $poolServerProc.Kill() } catch { /* already gone */ }
+      Write-Host 'Local proxy pool server stopped.' -ForegroundColor DarkGray
+    }
+  }
+  return
 }
 
 # ── Warn early if the app is not being served ────────────────────────────────

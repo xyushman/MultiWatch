@@ -29,8 +29,11 @@
       &#9654; {{ runCount }}
     </div>
 
-    <!-- Iframe -->
-    <div v-if="embedUrl" class="video-panel__embed">
+    <!-- Iframe (held back while this screen's proxy is being assigned/rotated) -->
+    <div v-if="embedUrl && proxyWaiting" class="video-panel__embed video-panel__embed--proxy" role="status" aria-live="polite">
+      <span>{{ proxyWaitingLabel }}</span>
+    </div>
+    <div v-else-if="embedUrl" class="video-panel__embed">
       <iframe
         ref="iframeEl"
         :key="iframeKey"
@@ -113,6 +116,7 @@ import { useEmbedFactory } from '../composables/useEmbedFactory.js';
 import { useRotation } from '../composables/useRotation.js';
 import { useResume } from '../composables/useResume.js';
 import { useLoopMode } from '../composables/useLoopMode.js';
+import { useScreenProxy, videoKeyFor } from '../composables/useScreenProxy.js';
 
 const props = defineProps({
   video:   { type: Object, required: true },
@@ -129,9 +133,28 @@ const { buildEmbedUrl } = useEmbedFactory();
 const { epoch, rotateUrl } = useRotation();
 const { resumeToken } = useResume();
 const { enabled: loopEnabled, loopEpoch } = useLoopMode();
+const { isScreenWindow, gateReady, activeKey, singleVideo, status: proxyStatus } = useScreenProxy();
 
 const reloadKey = ref(0);
 const iframeEl = ref(null);
+
+// Dedicated screen windows (`?screen=N`) wait for their proxy before mounting
+// the iframe: attach on page open, and on a video change let the server rotate
+// only this screen's proxy first. The new video is then loaded exactly once,
+// through the new exit, so watch time / view counts are not spammed by a
+// reload or a double player start. If the pool is unavailable the gate stays
+// open and the video plays anyway.
+const proxyWaiting = computed(() => {
+  if (!isScreenWindow.value) return false;
+  if (!gateReady.value) return true;
+  if (!singleVideo.value) return false;
+  const key = videoKeyFor(props.video);
+  return Boolean(key) && key !== activeKey.value;
+});
+const proxyWaitingLabel = computed(() => {
+  if (proxyStatus.value === 'attaching' || !gateReady.value) return 'Attaching proxy…';
+  return 'Switching proxy…';
+});
 
 // YouTube always loads muted so autoplay is allowed. Solo audio then unmutes
 // the chosen player through the iframe API instead of reloading (and restarting)
@@ -394,6 +417,19 @@ function reload() {
   font-weight: 500;
   pointer-events: none;
   z-index: 4;
+}
+
+/* Soft full-panel placeholder while a screen proxy is being assigned. */
+.video-panel__embed--proxy {
+  background: #0b0b0e;
+  color: rgba(255, 255, 255, 0.55);
+  font-size: 0.8rem;
+  letter-spacing: 0.02em;
+  animation: proxy-wait 1.4s ease-in-out infinite;
+}
+@keyframes proxy-wait {
+  0%, 100% { opacity: 0.75; }
+  50% { opacity: 0.4; }
 }
 
 /* ── Mobile: always show controls ───────────────────────────────────────── */

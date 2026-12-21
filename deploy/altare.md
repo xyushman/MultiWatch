@@ -1,7 +1,8 @@
 # altare — 24/7 loop mode runbook
 
 See [free-host.md](free-host.md) for the recommended free host (Oracle Cloud
-Always Free Ampere A1) and why other free hosts do not fit.
+Always Free Ampere A1) and why other free hosts do not fit. Step-by-step
+signup-to-running guide for Oracle: [oracle-free.md](oracle-free.md).
 
 Target: a Debian/Ubuntu VPS with systemd and root SSH. The server listens on
 `127.0.0.1` only; the kiosk browser runs headless and reaches the internet

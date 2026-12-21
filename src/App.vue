@@ -20,6 +20,7 @@
     />
     <ProxyPoolModal :open="proxyPoolOpen" @close="proxyPoolOpen = false" />
     <LoopStatus />
+    <ScreenProxyStatus />
     <ToastNotification />
   </div>
 </template>
@@ -32,6 +33,7 @@ import ScreenSetup from './components/ScreenSetup.vue';
 import AppSettings from './components/AppSettings.vue';
 import ProxyPoolModal from './components/ProxyPoolModal.vue';
 import LoopStatus from './components/LoopStatus.vue';
+import ScreenProxyStatus from './components/ScreenProxyStatus.vue';
 import ToastNotification from './components/ToastNotification.vue';
 import { useTheme } from './composables/useTheme.js';
 import { useToast } from './composables/useToast.js';
@@ -40,6 +42,7 @@ import { useRotation } from './composables/useRotation.js';
 import { useResume } from './composables/useResume.js';
 import { useLoopMode } from './composables/useLoopMode.js';
 import { useCloudSync } from './composables/useCloudSync.js';
+import { useScreenProxy } from './composables/useScreenProxy.js';
 import { useVideosStore } from './stores/videos.js';
 
 const { theme } = useTheme();
@@ -51,7 +54,17 @@ const { init: initRotation, epoch: rotationEpoch } = useRotation();
 const { init: initResume } = useResume();
 const { init: initLoop, enabled: loopModeEnabled } = useLoopMode();
 const { init: initCloudSync, clearRemote } = useCloudSync();
+const {
+  isScreenWindow,
+  singleVideo,
+  init: initScreenProxy,
+  rotateNow: rotateScreenProxyNow,
+} = useScreenProxy();
 
+// In a dedicated `?screen=N` window every proxy signal is per screen: the
+// rotation timer moves only that screen's proxy and video changes are handled
+// by useScreenProxy (POST /api/proxies/screen/N/change). The shared wall-route
+// rotation below is only for the normal multi-panel wall.
 const headerEl = ref(null);
 const screensOpen = ref(false);
 const settingsOpen = ref(false);
@@ -59,20 +72,30 @@ const proxyPoolOpen = ref(false);
 
 // Each stream rotation also advances the local proxy pool when its server is
 // running (static deployments have no /api/proxies; that failure stays silent).
+// A screen window with a single video must not rotate on a timer: that would
+// restart the player (and spam watch time). Only a video change rotates there.
 watch(rotationEpoch, (epoch) => {
   if (!epoch) return;
+  if (isScreenWindow.value) {
+    if (singleVideo.value) return;
+    rotateScreenProxyNow('rotation');
+    return;
+  }
   rotatePoolForRotation();
 });
 
 // Each new pasted URL is another wall change; advance the pool egress too so
 // a fresh exit is used. Static deployments have no /api/proxies; stays silent.
+// Screen windows get this per screen from useScreenProxy instead.
 let previousSource = store.mirrorSource;
 watch(
   () => store.mirrorSource,
   (next, prev) => {
     const before = prev ?? previousSource;
     previousSource = next;
-    if (next && before && next !== before) rotatePoolForRotation();
+    if (!next || !before || next === before) return;
+    if (isScreenWindow.value) return;
+    rotatePoolForRotation();
   },
 );
 
@@ -132,11 +155,16 @@ onMounted(async () => {
   // Loop mode (24/7): watch the single video's player for its end event.
   initLoop(store);
 
-  // Share/follow the wall through the server. A share link or a loop-mode
-  // player is an explicit one-off view: it must not adopt - or overwrite - the
-  // server's saved wall (otherwise a reload would replace the single looping
-  // video with whatever wall the server still holds).
-  const isolatedView = loadedFromUrl || loopModeEnabled.value;
+  // Dedicated `?screen=N` window: attach to this screen's proxy bridge, seed
+  // its video key (no rotation on reload) and gate the iframe until the proxy
+  // is assigned. A wall window without `?screen=` does nothing here.
+  await initScreenProxy(store);
+
+  // Share/follow the wall through the server. A share link, a screen window
+  // or a loop-mode player is an explicit one-off view: it must not adopt - or
+  // overwrite - the server's saved wall (otherwise a reload would replace the
+  // single looping video with whatever wall the server still holds).
+  const isolatedView = loadedFromUrl || loopModeEnabled.value || isScreenWindow.value;
   const adopted = await initCloudSync(store, {
     adopt: !isolatedView,
     push: !isolatedView,

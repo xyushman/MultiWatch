@@ -38,6 +38,27 @@ if (!TOR_PORTS.length) TOR_PORTS.push(9150, 9050);
 // Test-only escape hatch: lets the harvest test use local mock proxies.
 const ALLOW_PRIVATE_FREE = process.env.MULTIWATCH_ALLOW_PRIVATE_FREE === '1';
 
+// Per-screen proxies: every screen index (0..MAX_SCREENS-1) is its own
+// browser window with its own bridge port (SCREEN_BRIDGE_BASE + index) and
+// its own pool entry, so screens do not share an exit IP. The port range is
+// kept clear of the main bridge port (8899).
+const MAX_SCREENS = 60;
+const SCREEN_BRIDGE_BASE = (() => {
+  const preferred = toPort(process.env.MULTIWATCH_SCREEN_BRIDGE_BASE, 8900);
+  if (preferred === BRIDGE_PORT) return preferred + 1;
+  if (preferred < BRIDGE_PORT && BRIDGE_PORT < preferred + MAX_SCREENS) return BRIDGE_PORT + 1;
+  return preferred;
+})();
+// Don't let a reload loop or a rapid source flip cut a screen's tunnels more
+// than once per this window. Same-video reloads never rotate at all. The env
+// override exists so tests (and operators who want instant flips) can tune it.
+const SCREEN_CHANGE_COOLDOWN_MS = (() => {
+  const n = Number(process.env.MULTIWATCH_SCREEN_CHANGE_COOLDOWN_MS);
+  if (Number.isFinite(n) && n >= 0 && n <= 600000) return Math.round(n);
+  return 5000;
+})();
+const SCREEN_VIDEO_KEY_MAX = 200;
+
 const AUTO_TTL_MS = 20 * 60 * 1000;
 const AUTO_MAX_ENTRIES = 16;
 const MAX_ENTRIES = 64;
@@ -79,6 +100,11 @@ function defaultState() {
     },
     tor: { port: null, circuits: [], lastRaceAt: null, lastRace: null },
     harvest: { lastAt: null, lastResult: null },
+    // screen index (string) -> entry id | 'tor' | 'direct'. Missing = unassigned.
+    screens: {},
+    // screen index (string) -> { videoKey, lastChangeAt, lastRotateAt, lastReason, attachedAt }.
+    // Used by POST /screen/:n/change so the same video never rotates twice.
+    screenSignals: {},
     updatedAt: 0,
   };
 }
@@ -88,6 +114,49 @@ let loaded = false;
 let loadingPromise = null;
 let saveTimer = null;
 let saveChain = Promise.resolve();
+
+// Active tunnels per bridge scope ('shared' or 's<screenIndex>'). Cutting a
+// scope's tunnels forces the browser to open fresh connections, so a rotated
+// route is really used instead of a pooled keep-alive tunnel through the old
+// exit. Only the affected window's connections are cut, never all screens.
+const routeTunnels = new Map();
+
+function tunnelScope(screenId) {
+  return screenId === null || screenId === undefined ? 'shared' : `s${screenId}`;
+}
+
+function trackTunnel(scope, socket) {
+  let set = routeTunnels.get(scope);
+  if (!set) {
+    set = new Set();
+    routeTunnels.set(scope, set);
+  }
+  set.add(socket);
+  socket.once('close', () => {
+    const current = routeTunnels.get(scope);
+    if (!current) return;
+    current.delete(socket);
+    if (!current.size) routeTunnels.delete(scope);
+  });
+}
+
+function cutTunnels(scope) {
+  const set = routeTunnels.get(scope);
+  if (!set) return 0;
+  const sockets = [...set];
+  routeTunnels.delete(scope);
+  for (const socket of sockets) {
+    try { socket.destroy(); } catch { /* already closed */ }
+  }
+  return sockets.length;
+}
+
+/** Change the shared wall route and force its open tunnels to reconnect. */
+function setActiveRoute(nextId) {
+  const previous = state.settings.activeId;
+  state.settings.activeId = nextId;
+  if (previous !== nextId) cutTunnels('shared');
+}
 
 function sanitizeState(data) {
   const base = defaultState();
@@ -153,7 +222,35 @@ function sanitizeState(data) {
     lastResult: rawHarvest.lastResult && typeof rawHarvest.lastResult === 'object' ? rawHarvest.lastResult : null,
   };
 
-  return { entries, settings, tor, harvest, updatedAt: data.updatedAt || 0 };
+  const screens = {};
+  const rawScreens = data.screens && typeof data.screens === 'object' ? data.screens : {};
+  for (const [key, value] of Object.entries(rawScreens)) {
+    const index = Number(key);
+    if (!Number.isInteger(index) || index < 0 || index >= MAX_SCREENS) continue;
+    if (typeof value === 'string' && value) screens[String(index)] = value;
+  }
+
+  const screenSignals = {};
+  const rawSignals = data.screenSignals && typeof data.screenSignals === 'object' ? data.screenSignals : {};
+  for (const [key, value] of Object.entries(rawSignals)) {
+    const index = Number(key);
+    if (!Number.isInteger(index) || index < 0 || index >= MAX_SCREENS) continue;
+    if (!value || typeof value !== 'object') continue;
+    const signal = {
+      videoKey: typeof value.videoKey === 'string' && value.videoKey
+        ? value.videoKey.slice(0, SCREEN_VIDEO_KEY_MAX)
+        : null,
+      lastChangeAt: Number.isFinite(value.lastChangeAt) ? value.lastChangeAt : null,
+      lastRotateAt: Number.isFinite(value.lastRotateAt) ? value.lastRotateAt : null,
+      lastReason: typeof value.lastReason === 'string' ? value.lastReason.slice(0, 64) : null,
+      attachedAt: Number.isFinite(value.attachedAt) ? value.attachedAt : null,
+    };
+    if (signal.videoKey || signal.lastChangeAt || signal.attachedAt) {
+      screenSignals[String(index)] = signal;
+    }
+  }
+
+  return { entries, settings, tor, harvest, screens, screenSignals, updatedAt: data.updatedAt || 0 };
 }
 
 export async function initPool() {
@@ -173,6 +270,10 @@ export async function initPool() {
       && !state.entries.some((e) => e.id === state.settings.activeId)
     ) {
       state.settings.activeId = null;
+    }
+    for (const [key, id] of Object.entries(state.screens)) {
+      const valid = id === 'direct' || id === 'tor' || state.entries.some((e) => e.id === id);
+      if (!valid) delete state.screens[key];
     }
     loaded = true;
     ensureActiveSelection();
@@ -305,10 +406,10 @@ function ensureActiveSelection() {
   if (current && isUsable(current)) return;
   const next = pickUsable();
   if (next) {
-    state.settings.activeId = next.id;
+    setActiveRoute(next.id);
     saveSoon();
   } else if (id) {
-    state.settings.activeId = null;
+    setActiveRoute(null);
     saveSoon();
   }
 }
@@ -500,7 +601,15 @@ export async function removeEntry(id) {
   const before = state.entries.length;
   state.entries = state.entries.filter((e) => e.id !== id);
   if (state.entries.length === before) return false;
-  if (state.settings.activeId === id) state.settings.activeId = null;
+  if (state.settings.activeId === id) setActiveRoute(null);
+  // Screens that used this proxy move to a different usable one.
+  for (const [key, assigned] of Object.entries(state.screens)) {
+    if (assigned !== id) continue;
+    const index = Number(key);
+    const next = pickScreenEntry(index, { excludeIds: [id] });
+    if (next) setScreenAssignment(index, next.id, 'removed');
+    else delete state.screens[key];
+  }
   ensureActiveSelection();
   saveSoon();
   return true;
@@ -949,7 +1058,7 @@ async function gatherCycleResults({ count, deadlineAt }) {
   return { results: results.slice(0, count), tested, lastError };
 }
 
-function commitCycle(results) {
+function commitCycle(results, { assignActive = true } = {}) {
   const oldFree = state.entries.filter((e) => e.origin === 'free');
   const custom = state.entries.filter((e) => e.origin !== 'free');
   // Never evict custom entries: if the pool is near the entry cap, cycle as
@@ -996,23 +1105,33 @@ function commitCycle(results) {
 
   const replacedIds = new Set(oldFree.map((e) => e.id));
   state.entries = [...custom, ...freshEntries];
-  state.settings.activeId = chosen.id;
+  if (assignActive) setActiveRoute(chosen.id);
+  // Screens that pointed at a replaced free proxy get a new one, never a dud.
+  if (replacedIds.size) remapScreensAfterReplace(replacedIds);
   saveSoon();
 
+  const activeNow = state.settings.activeId
+    ? state.entries.find((e) => e.id === state.settings.activeId) || null
+    : null;
   return {
     previousId,
     previousExitIp,
     verified: freshEntries.length,
-    activeId: chosen.id,
-    activeTitle: `${chosen.origin === 'free' ? 'Free' : 'Custom'} ${protocolLabel(chosen.protocol)}`,
-    exitIp: chosen.exitIp || null,
-    exitPlace: chosen.exitCity || chosen.exitCountry || null,
-    latencyMs: chosen.latencyMs || null,
+    activeId: state.settings.activeId || null,
+    activeTitle: activeNow
+      ? `${activeNow.origin === 'free' ? 'Free' : 'Custom'} ${protocolLabel(activeNow.protocol)}`
+      : (state.settings.activeId ? String(state.settings.activeId) : 'Direct (no proxy)'),
+    exitIp: activeNow?.exitIp || null,
+    exitPlace: activeNow?.exitCity || activeNow?.exitCountry || null,
+    latencyMs: activeNow?.latencyMs || null,
     replaced: replacedIds.size,
+    chosenId: chosen.id,
+    chosenExitIp: chosen.exitIp || null,
+    chosenPlace: chosen.exitCity || chosen.exitCountry || null,
   };
 }
 
-async function runCycle({ count = CYCLE_RESULTS_DEFAULT } = {}) {
+async function runCycle({ count = CYCLE_RESULTS_DEFAULT } = {}, commitOptions = {}) {
   await initPool();
   const wanted = Math.max(1, Math.min(CYCLE_MAX_RESULTS, Math.round(Number(count) || CYCLE_RESULTS_DEFAULT)));
   const startedAt = Date.now();
@@ -1040,7 +1159,7 @@ async function runCycle({ count = CYCLE_RESULTS_DEFAULT } = {}) {
       };
     }
 
-    const committed = commitCycle(results);
+    const committed = commitCycle(results, commitOptions);
     if (!committed) {
       return {
         ok: false,
@@ -1075,15 +1194,65 @@ async function runCycle({ count = CYCLE_RESULTS_DEFAULT } = {}) {
   }
 }
 
-export function cycleProxies(options = {}) {
+function runSharedCycle(options, commitOptions) {
   if (cyclePromise) return cyclePromise;
   cyclePromise = (async () => {
     if (harvestPromise) await harvestPromise.catch(() => {});
-    return runCycle(options);
+    return runCycle(options, commitOptions);
   })().finally(() => {
     cyclePromise = null;
   });
   return cyclePromise;
+}
+
+export function cycleProxies(options = {}) {
+  return runSharedCycle(options, { assignActive: true });
+}
+
+/**
+ * Per-screen cycle: refresh the verified free proxies without moving the
+ * shared (wall) active route, then move one screen to a fresh proxy whose
+ * exit differs from the one that screen was using. Used when a screen's video
+ * changes (or on demand), so only that window gets a new exit IP.
+ *
+ * At most one cycle runs at a time; concurrent calls share the in-flight run.
+ */
+export async function cycleScreenEgress(index, { count = CYCLE_RESULTS_DEFAULT } = {}) {
+  const screen = normalizeScreenIndex(index);
+  if (screen === null) throw new Error(`screen index must be 0..${MAX_SCREENS - 1}`);
+  await initPool();
+  return runScreenOp(screen, () => doCycleScreenEgress(screen, count));
+}
+
+async function doCycleScreenEgress(screen, count = CYCLE_RESULTS_DEFAULT) {
+  const before = screenAssignmentInfo(screen);
+  const excludeExitIp = before.entry?.exitIp || null;
+  const cycle = await runSharedCycle({ count }, { assignActive: false });
+  const fresh = Boolean(cycle && cycle.ok && cycle.verified > 0);
+  // Fresh proxies (if any) were committed above; rotate over what is usable.
+  const picked = rotateScreen(screen, {
+    reason: fresh ? 'video-change' : 'video-change-partial',
+    excludeExitIp,
+  });
+  if (fresh && picked?.changed) picked.exitChanged = picked.entry?.exitIp !== excludeExitIp;
+  const pickedEntry = picked?.entry || null;
+  const activeTitle = pickedEntry
+    ? `Screen ${screen + 1}: ${pickedEntry.origin === 'free' ? 'Free' : 'Custom'} ${protocolLabel(pickedEntry.protocol)}`
+    : (picked?.reason === 'fixed-route'
+      ? `Screen ${screen + 1}: ${before.id === 'tor' ? 'Tor' : 'Direct'}`
+      : 'Direct (no proxy)');
+  return {
+    ...(cycle || { ok: false }),
+    // Per-screen callers read these as "the route this screen now uses".
+    activeId: pickedEntry?.id || before.id || null,
+    activeTitle,
+    exitIp: pickedEntry?.exitIp || null,
+    exitPlace: pickedEntry?.exitCity || pickedEntry?.exitCountry || null,
+    latencyMs: pickedEntry?.latencyMs ?? null,
+    screen: screen + 1,
+    screenActive: picked,
+    screens: screensSummary(),
+  };
 }
 
 // ── Tor stream-isolated circuits ───────────────────────────────────────────
@@ -1154,7 +1323,7 @@ export async function selectEgress(id) {
     if (!tor.available) {
       throw new Error(`Tor SOCKS5 is not listening on 127.0.0.1:${TOR_PORTS.join(' or ')}`);
     }
-    state.settings.activeId = 'tor';
+    setActiveRoute('tor');
     saveSoon();
     if (!state.tor.circuits.length && !torRacePromise) {
       raceTorCircuits().catch(() => {});
@@ -1162,13 +1331,13 @@ export async function selectEgress(id) {
     return getSnapshot();
   }
   if (id === 'direct' || id === null || id === '') {
-    state.settings.activeId = 'direct';
+    setActiveRoute('direct');
     saveSoon();
     return getSnapshot();
   }
   const entry = state.entries.find((e) => e.id === id);
   if (!entry) throw new Error('proxy not found');
-  state.settings.activeId = entry.id;
+  setActiveRoute(entry.id);
   saveSoon();
   return getSnapshot();
 }
@@ -1188,7 +1357,7 @@ export async function rotateEgress(reason = 'manual') {
   if (!usable.length) {
     if (state.settings.autoHarvest) maybeAutoHarvest('exhausted');
     if (id !== 'direct') {
-      state.settings.activeId = null;
+      setActiveRoute(null);
       saveSoon();
     }
     return getSnapshot();
@@ -1196,7 +1365,7 @@ export async function rotateEgress(reason = 'manual') {
 
   const index = usable.findIndex((e) => e.id === id);
   const next = usable[(index + 1 + usable.length) % usable.length];
-  state.settings.activeId = next.id;
+  setActiveRoute(next.id);
   saveSoon();
   return getSnapshot();
 }
@@ -1231,6 +1400,443 @@ export async function updateSettings(patch = {}) {
   if (changed) saveSoon();
   if (state.settings.autoHarvest && !pickUsable()) maybeAutoHarvest('setting');
   return getSnapshot();
+}
+
+// ── Per-screen proxies ─────────────────────────────────────────────────────
+// Each screen index (0..MAX_SCREENS-1) owns one pool entry and one dedicated
+// bridge port. The browser window for that screen is launched with
+// `--proxy-server=http://127.0.0.1:<base+index>`, so its YouTube traffic exits
+// through that entry only. Rotating a screen's entry never touches the shared
+// wall route (settings.activeId) or another screen's entry.
+
+// `screenLog` is a small ring of assignment changes for the proxy panel.
+let screenLog = [];
+
+function normalizeScreenIndex(value) {
+  const n = Number(value);
+  if (!Number.isInteger(n) || n < 0 || n >= MAX_SCREENS) return null;
+  return n;
+}
+
+function screenBridgePort(index) {
+  return SCREEN_BRIDGE_BASE + index;
+}
+
+function screenEntryCandidates(excludeIds = []) {
+  const skip = new Set(excludeIds.filter(Boolean));
+  return state.entries
+    .filter((e) => !skip.has(e.id) && isUsable(e))
+    .sort((a, b) => scoreEntry(b) - scoreEntry(a));
+}
+
+/**
+ * Choose the best usable entry for a screen, preferring one no other screen
+ * uses. Within the same tier, spread exits (skip the screen's own last exit)
+ * and then walk the ranked list by `cursor` so repeated rotations move on.
+ */
+function pickScreenEntry(index, { excludeIds = [], excludeExitIp = null } = {}) {
+  const candidates = screenEntryCandidates(excludeIds);
+  if (!candidates.length) return null;
+  const usedByOthers = new Set();
+  for (const [key, id] of Object.entries(state.screens)) {
+    if (Number(key) !== index && typeof id === 'string') usedByOthers.add(id);
+  }
+  const tiers = [
+    candidates.filter((e) => !usedByOthers.has(e.id) && (!excludeExitIp || e.exitIp !== excludeExitIp)),
+    candidates.filter((e) => !usedByOthers.has(e.id)),
+    candidates.filter((e) => !excludeExitIp || e.exitIp !== excludeExitIp),
+    candidates,
+  ];
+  const pool = tiers.find((t) => t.length) || candidates;
+  return pool[Math.abs(index) % pool.length];
+}
+
+function setScreenAssignment(index, id, reason = null) {
+  const key = String(index);
+  const previous = state.screens[key] ?? null;
+  if (!id || id === 'direct') {
+    // 'direct' is an explicit assignment; null deletes.
+    if (id === 'direct') state.screens[key] = 'direct';
+    else delete state.screens[key];
+  } else {
+    state.screens[key] = id;
+  }
+  const current = state.screens[key] ?? null;
+  if (current !== previous) {
+    // The route changed: drop this screen's old tunnels so the next request
+    // opens a fresh connection through the new proxy.
+    cutTunnels(`s${index}`);
+  }
+  if (reason) {
+    screenLog.push({
+      at: Date.now(),
+      screen: index + 1,
+      from: previous,
+      to: current,
+      reason,
+    });
+    if (screenLog.length > 40) screenLog.splice(0, screenLog.length - 40);
+  }
+  saveSoon();
+}
+
+function screenAssignmentCard(info) {
+  return {
+    screen: info.screen,
+    index: info.index,
+    bridgePort: info.bridgePort,
+    bridgeRunning: info.bridgeRunning,
+    kind: info.kind,
+    id: info.id,
+    exitIp: info.entry?.exitIp || null,
+    exitPlace: info.entry ? (info.entry.exitCity || info.entry.exitCountry || null) : null,
+    entry: info.entry ? entryCard(info.entry) : null,
+  };
+}
+
+function screenAssignmentInfo(index) {
+  const key = String(index);
+  const id = state.screens[key] ?? null;
+  let entry = null;
+  let kind = 'unassigned';
+  if (id === 'direct') kind = 'direct';
+  else if (id === 'tor') kind = 'tor';
+  else if (id) {
+    entry = state.entries.find((e) => e.id === id) || null;
+    kind = entry ? 'entry' : 'missing';
+  }
+  return {
+    screen: index + 1,
+    index,
+    bridgePort: screenBridgePort(index),
+    bridgeRunning: screenBridgeRunning(index),
+    id,
+    kind,
+    entry,
+  };
+}
+
+function screenSignalCard(index) {
+  const signal = state.screenSignals[String(index)];
+  if (!signal) {
+    return { videoKey: null, lastChangeAt: null, lastRotateAt: null, lastReason: null, attachedAt: null };
+  }
+  return {
+    videoKey: signal.videoKey ?? null,
+    lastChangeAt: signal.lastChangeAt ?? null,
+    lastRotateAt: signal.lastRotateAt ?? null,
+    lastReason: signal.lastReason ?? null,
+    attachedAt: signal.attachedAt ?? null,
+  };
+}
+
+function screenSignalFor(index) {
+  const key = String(index);
+  let signal = state.screenSignals[key];
+  if (!signal) {
+    signal = {
+      videoKey: null,
+      lastChangeAt: null,
+      lastRotateAt: null,
+      lastReason: null,
+      attachedAt: null,
+    };
+    state.screenSignals[key] = signal;
+  }
+  return signal;
+}
+
+function normalizeVideoKey(value) {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+  return trimmed.slice(0, SCREEN_VIDEO_KEY_MAX);
+}
+
+function screensSummary() {
+  const list = [];
+  let assigned = 0;
+  for (let i = 0; i < MAX_SCREENS; i++) {
+    const info = screenAssignmentInfo(i);
+    if (info.kind === 'entry' || info.kind === 'direct' || info.kind === 'tor') assigned += 1;
+    const card = screenAssignmentCard(info);
+    card.signal = screenSignalCard(i);
+    list.push(card);
+  }
+  return { assigned, used: withEntriesAssigned(), list };
+}
+
+function withEntriesAssigned() {
+  const set = new Set();
+  for (const id of Object.values(state.screens)) {
+    if (typeof id === 'string' && id !== 'direct' && id !== 'tor') set.add(id);
+  }
+  return set.size;
+}
+
+function sameExit(a, b) {
+  if (!a && !b) return true;
+  if (!a || !b) return false;
+  if (a.exitIp && b.exitIp) return a.exitIp === b.exitIp;
+  return entryKey(a) === entryKey(b);
+}
+
+function screenNeedsRotation(index, excludeExitIp = null) {
+  const info = screenAssignmentInfo(index);
+  if (info.kind === 'unassigned' || info.kind === 'missing') return true;
+  if (['direct', 'tor'].includes(info.id)) return false;
+  if (!info.entry || !isUsable(info.entry)) return true;
+  if (excludeExitIp && info.entry.exitIp && info.entry.exitIp === excludeExitIp) return true;
+  return false;
+}
+
+/** Move one screen to a different usable proxy. Never touches other screens. */
+function rotateScreen(index, { reason = 'manual', excludeExitIp = null, excludeIds = [] } = {}) {
+  const before = screenAssignmentInfo(index);
+  const beforeExit = before.entry?.exitIp || null;
+  if (before.kind === 'direct' || before.kind === 'tor') {
+    // Explicit non-pool routes stay put unless asked to move off them.
+    return {
+      screen: index + 1, changed: false, reason: 'fixed-route',
+      from: { id: before.id, exitIp: null }, to: { id: before.id, exitIp: null },
+      entry: before.entry,
+    };
+  }
+  // Prefer an entry whose endpoint and exit differ from the current one.
+  const exclude = [...excludeIds, before.id].filter(Boolean);
+  let next = null;
+  let skipExit = excludeExitIp ?? beforeExit;
+  if (skipExit) {
+    next = pickScreenEntry(index, { excludeIds: exclude, excludeExitIp: skipExit });
+  }
+  if (!next) next = pickScreenEntry(index, { excludeIds: exclude });
+  if (!next) {
+    // Only the current entry is usable: keep it rather than going direct.
+    if (before.entry && isUsable(before.entry)) {
+      return {
+        screen: index + 1, changed: false, reason: 'no-alternative',
+        from: { id: before.id, exitIp: beforeExit }, to: { id: before.id, exitIp: beforeExit },
+        entry: before.entry,
+      };
+    }
+    setScreenAssignment(index, null, reason);
+    return {
+      screen: index + 1, changed: true, reason,
+      from: { id: before.id, exitIp: beforeExit }, to: { id: null, exitIp: null }, entry: null,
+    };
+  }
+  setScreenAssignment(index, next.id, reason);
+  return {
+    screen: index + 1,
+    changed: next.id !== before.id,
+    exitChanged: (next.exitIp || null) !== (beforeExit || null),
+    reason,
+    from: { id: before.id, exitIp: beforeExit },
+    to: { id: next.id, exitIp: next.exitIp || null, exitPlace: next.exitCity || next.exitCountry || null },
+    entry: next,
+    entryCard: entryCard(next),
+  };
+}
+
+function remapScreensAfterReplace(replacedIds) {
+  let changed = 0;
+  for (let i = 0; i < MAX_SCREENS; i++) {
+    const id = state.screens[String(i)];
+    if (!id || !replacedIds.has(id)) continue;
+    // Replaced entries are already gone from state.entries; pick from the
+    // fresh set, preferring an entry no other screen uses.
+    const next = pickScreenEntry(i);
+    if (next) setScreenAssignment(i, next.id, 'cycle-replaced');
+    else setScreenAssignment(i, null, 'cycle-replaced');
+    changed += 1;
+  }
+  return changed;
+}
+
+/**
+ * Called by a screen window's manual rotate button. Always moves the screen
+ * to another usable pool entry (unless it is pinned to direct/Tor).
+ */
+export async function rotateScreenEgress(index, { reason = 'video-change', excludeExitIp = null } = {}) {
+  const screen = normalizeScreenIndex(index);
+  if (screen === null) throw new Error(`screen index must be 0..${MAX_SCREENS - 1}`);
+  await initPool();
+  return runScreenOp(screen, async () => {
+    const picked = rotateScreen(screen, { reason, excludeExitIp });
+    return {
+      screen: screen + 1,
+      skipped: picked.reason === 'fixed-route',
+      ...picked,
+      assignment: screenAssignmentCard(screenAssignmentInfo(screen)),
+      screens: screensSummary(),
+    };
+  });
+}
+
+// One serialized queue per screen: a window and the API can race, and the
+// same-video check must see the previous change's result before deciding.
+const screenOpChains = new Map();
+
+function runScreenOp(index, task) {
+  const key = String(index);
+  const previous = screenOpChains.get(key) || Promise.resolve();
+  const run = previous.catch(() => {}).then(task);
+  const tail = run.catch(() => {}).finally(() => {
+    if (screenOpChains.get(key) === tail) screenOpChains.delete(key);
+  });
+  screenOpChains.set(key, tail);
+  return run;
+}
+
+/**
+ * A dedicated screen window calls this when it opens: starts its own bridge
+ * on SCREEN_BRIDGE_BASE + index, gives it a proxy if it has none, and seeds
+ * the current video key WITHOUT rotating (a reload of the same video must not
+ * restart the player or count as a new change). The response tells the window
+ * which local bridge port to use.
+ */
+export async function attachScreen(index, { videoKey = null } = {}) {
+  const screen = normalizeScreenIndex(index);
+  if (screen === null) throw new Error(`screen index must be 0..${MAX_SCREENS - 1}`);
+  await initPool();
+  return runScreenOp(screen, async () => {
+    const bridge = await ensureScreenBridge(screen);
+    const signal = screenSignalFor(screen);
+    signal.attachedAt = Date.now();
+    const key = normalizeVideoKey(videoKey);
+    // Seed the current video key without rotating (a reload of the same video
+    // must not restart the player or count as a new change). If the server
+    // already knows a DIFFERENT key - e.g. the video was changed and the
+    // window reloaded before its change signal landed - keep the old key so
+    // the client's normal change signal performs the rotation.
+    if (key && !signal.videoKey) signal.videoKey = key;
+    const pendingChange = Boolean(key && signal.videoKey && key !== signal.videoKey);
+    if (!state.screens[String(screen)]) {
+      const next = pickScreenEntry(screen);
+      if (next) setScreenAssignment(screen, next.id, 'attach');
+      else if (state.settings.autoHarvest) maybeAutoHarvest('empty');
+    }
+    saveSoon();
+    return {
+      screen: screen + 1,
+      index: screen,
+      videoKey: signal.videoKey || null,
+      pendingChange,
+      rotated: false,
+      reason: pendingChange ? 'pending-change' : 'attached',
+      bridge,
+      assignment: screenAssignmentCard(screenAssignmentInfo(screen)),
+    };
+  });
+}
+
+/**
+ * Client signaling: "this screen is now showing video `videoKey`".
+ *
+ * Guard rails against spamming watch time / views:
+ *   - the same videoKey never rotates twice (page reloads, iframe remounts,
+ *     retries and double signals are no-ops);
+ *   - at most one rotation per screen per SCREEN_CHANGE_COOLDOWN_MS;
+ *   - the shared wall route and other screens' proxies are never touched;
+ *   - only the changed screen's open tunnels are cut so its next request uses
+ *     the new proxy exactly once (the new player load, no extra reload).
+ *
+ * mode: 'rotate' (default, fast, picks another already-verified entry) or
+ *       'cycle'  (verifies fresh free proxies first, like loop mode; slow).
+ */
+export async function signalScreenVideoChange(index, { videoKey, mode = 'rotate', count } = {}) {
+  const screen = normalizeScreenIndex(index);
+  if (screen === null) throw new Error(`screen index must be 0..${MAX_SCREENS - 1}`);
+  const key = normalizeVideoKey(videoKey);
+  if (!key) {
+    const err = new Error('videoKey is required');
+    err.statusCode = 400;
+    throw err;
+  }
+  await initPool();
+  return runScreenOp(screen, async () => {
+    const signal = screenSignalFor(screen);
+    if (signal.videoKey === key) {
+      return {
+        screen: screen + 1,
+        index: screen,
+        videoKey: key,
+        rotated: false,
+        changed: false,
+        exitChanged: false,
+        reason: 'same-video',
+        from: screenAssignmentInfo(screen).id ?? null,
+        to: null,
+        entry: null,
+        assignment: screenAssignmentCard(screenAssignmentInfo(screen)),
+      };
+    }
+
+    const now = Date.now();
+    signal.videoKey = key;
+    signal.lastChangeAt = now;
+    const tooSoon = Boolean(signal.lastRotateAt)
+      && now - signal.lastRotateAt < SCREEN_CHANGE_COOLDOWN_MS;
+
+    let result;
+    let cycleResult = null;
+    if (tooSoon) {
+      result = { changed: false, exitChanged: false, reason: 'cooldown', from: null, to: null, entry: null };
+    } else if (mode === 'cycle') {
+      cycleResult = await doCycleScreenEgress(screen, count);
+      const picked = cycleResult?.screenActive || {};
+      result = {
+        changed: Boolean(picked.changed),
+        exitChanged: Boolean(picked.exitChanged),
+        reason: picked.reason || 'video-change',
+        from: picked.from || null,
+        to: picked.to || null,
+        entry: picked.entryCard || null,
+      };
+    } else {
+      const picked = rotateScreen(screen, { reason: 'video-change' });
+      result = {
+        changed: Boolean(picked.changed),
+        exitChanged: Boolean(picked.exitChanged),
+        reason: picked.reason || 'video-change',
+        from: picked.from || null,
+        to: picked.to || null,
+        entry: picked.entryCard || null,
+      };
+    }
+
+    if (result.changed) signal.lastRotateAt = Date.now();
+    signal.lastReason = result.reason;
+    saveSoon();
+
+    return {
+      screen: screen + 1,
+      index: screen,
+      videoKey: key,
+      rotated: Boolean(result.changed),
+      ...result,
+      ...(cycleResult ? { cycle: cycleResult } : {}),
+      assignment: screenAssignmentCard(screenAssignmentInfo(screen)),
+    };
+  });
+}
+
+export async function selectScreenEgress(index, id) {
+  const screen = normalizeScreenIndex(index);
+  if (screen === null) throw new Error(`screen index must be 0..${MAX_SCREENS - 1}`);
+  await initPool();
+  return runScreenOp(screen, async () => {
+    if (id === null || id === undefined || id === '' || id === 'direct' || id === 'tor') {
+      setScreenAssignment(screen, id === 'tor' ? 'tor' : (id === 'direct' ? 'direct' : null), 'manual');
+      saveSoon();
+      return getSnapshot();
+    }
+    const entry = state.entries.find((e) => e.id === id);
+    if (!entry) throw new Error('proxy not found');
+    setScreenAssignment(screen, entry.id, 'manual');
+    saveSoon();
+    return getSnapshot();
+  });
 }
 
 // ── Snapshot ───────────────────────────────────────────────────────────────
@@ -1300,6 +1906,8 @@ export async function getSnapshot({ auto = false } = {}) {
     bridge: bridgeInfo(),
     activeId: state.settings.activeId || null,
     active: describeActive(),
+    screens: screensSummary(),
+    screenLog: screenLog.slice(),
     settings: { ...state.settings },
     warp: { available: warp.available, port: WARP_PORT },
     tor: {
@@ -1347,9 +1955,73 @@ const bridgeStats = {
 let bridgeServer = null;
 let bridgeListening = false;
 let bridgeError = null;
+const screenBridgeServers = new Array(MAX_SCREENS).fill(null);
+const screenBridgeStarting = new Array(MAX_SCREENS).fill(null);
+const screenBridgeErrors = {};
 let torCursor = 0;
 
+/** True when a bridge listens on this local port for screen `index`. */
+function screenBridgeRunning(index) {
+  return Boolean(screenBridgeServers[index]);
+}
+
+function screenBridgeStatus(index) {
+  const port = screenBridgePort(index);
+  return {
+    index,
+    screen: index + 1,
+    host: BRIDGE_HOST,
+    port,
+    url: `http://${BRIDGE_HOST}:${port}`,
+    running: Boolean(screenBridgeServers[index]),
+    error: screenBridgeErrors[index] || null,
+  };
+}
+
+/**
+ * Start the screen's private bridge on first use. Started lazily (when its
+ * window attaches) so a 1-window loop deployment does not open 60 listeners.
+ */
+async function ensureScreenBridge(index) {
+  if (screenBridgeServers[index]) return screenBridgeStatus(index);
+  const port = screenBridgePort(index);
+  if (port === BRIDGE_PORT) {
+    screenBridgeErrors[index] = `screen bridge port conflicts with main bridge (${BRIDGE_PORT})`;
+    return screenBridgeStatus(index);
+  }
+  if (!screenBridgeStarting[index]) {
+    screenBridgeStarting[index] = new Promise((resolve) => {
+      const server = net.createServer((client) => {
+        handleBridgeClient(client, String(index)).catch(() => {
+          try {
+            client.destroy();
+          } catch { /* already closed */ }
+        });
+      });
+      server.on('error', (err) => {
+        screenBridgeErrors[index] = err?.code === 'EADDRINUSE'
+          ? `port ${port} is already in use`
+          : describeError(err);
+        resolve();
+      });
+      server.listen(port, BRIDGE_HOST, () => {
+        screenBridgeServers[index] = server;
+        delete screenBridgeErrors[index];
+        resolve();
+      });
+    }).finally(() => {
+      screenBridgeStarting[index] = null;
+    });
+  }
+  await screenBridgeStarting[index];
+  return screenBridgeStatus(index);
+}
+
 function bridgeInfo() {
+  const screenBridges = [];
+  for (let i = 0; i < MAX_SCREENS; i++) {
+    screenBridges.push(screenBridgeStatus(i));
+  }
   return {
     running: bridgeListening,
     host: BRIDGE_HOST,
@@ -1359,12 +2031,15 @@ function bridgeInfo() {
     connections: bridgeStats.connections,
     tunnels: bridgeStats.tunnels,
     lastError: bridgeStats.lastError,
+    screenBasePort: SCREEN_BRIDGE_BASE,
+    screenCount: MAX_SCREENS,
+    screenBridges,
   };
 }
 
-function noteBridgeFailure(entry, err) {
+function noteBridgeFailure(entry, err, screenId = null) {
   const message = describeError(err);
-  bridgeStats.lastError = { at: Date.now(), message, entryId: entry?.id || null };
+  bridgeStats.lastError = { at: Date.now(), message, entryId: entry?.id || null, screen: screenId };
   if (!entry) return;
   entry.error = message;
   entry.failCount = (entry.failCount || 0) + 1;
@@ -1374,47 +2049,94 @@ function noteBridgeFailure(entry, err) {
     return;
   }
   if (entry.failCount >= FAIL_THRESHOLD) entry.status = 'dead';
+  if (screenId !== null) {
+    // A screen only ever rotates its own proxy; never the shared wall route.
+    if (state.screens[screenId] === entry.id) {
+      const index = Number(screenId);
+      const next = pickScreenEntry(index, { excludeIds: [entry.id] });
+      if (next) {
+        setScreenAssignment(index, next.id, 'failover');
+      } else if (entry.status === 'dead') {
+        setScreenAssignment(index, null, 'failover');
+        if (state.settings.autoHarvest && !state.entries.some(isUsable)) maybeAutoHarvest('exhausted');
+      }
+    }
+    saveSoon();
+    return;
+  }
   if (state.settings.activeId === entry.id) {
     const next = pickUsable(entry.id);
     if (next) {
-      state.settings.activeId = next.id;
+      setActiveRoute(next.id);
     } else if (entry.status === 'dead') {
-      state.settings.activeId = null;
+      setActiveRoute(null);
       if (state.settings.autoHarvest) maybeAutoHarvest('exhausted');
     }
   }
   saveSoon();
 }
 
-async function resolveBridgeRoute() {
+async function torRoute() {
+  const tor = await detectTor(true);
+  if (!tor.available) {
+    throw new Error(`Tor SOCKS5 is not listening on 127.0.0.1:${TOR_PORTS.join(' or ')}`);
+  }
+  let circuits = state.tor.circuits.filter((c) => c.exitIp);
+  if (!circuits.length) {
+    await raceTorCircuits().catch(() => {});
+    circuits = state.tor.circuits.filter((c) => c.exitIp);
+    if (!circuits.length) throw new Error('Tor circuits failed to build; check the Tor log.');
+  }
+  // torCursor advances per connection, so two screens on Tor use different
+  // stream-isolated circuits (different exit IPs).
+  const circuit = circuits[torCursor++ % circuits.length];
+  return {
+    hops: [{
+      protocol: 'socks5',
+      host: '127.0.0.1',
+      port: tor.port,
+      username: circuit.username,
+      password: circuit.password,
+    }],
+    label: 'Tor',
+    entry: null,
+  };
+}
+
+/** Route for one screen's bridge port. Missing assignment = Direct. */
+async function resolveScreenRoute(screenId) {
+  const index = Number(screenId);
+  const id = state.screens[screenId] || null;
+  if (id === 'direct') return { hops: [], label: 'direct', entry: null };
+  if (id === 'tor') return torRoute();
+
+  let entry = id ? state.entries.find((e) => e.id === id) || null : null;
+  if (!entry || (!isUsable(entry) && state.settings.autoSwitch)) {
+    let next = pickScreenEntry(index, { excludeIds: entry ? [entry.id] : [] });
+    if (!next && state.settings.autoHarvest) {
+      await maybeAutoHarvest('exhausted', { waitMs: 6000 });
+      next = pickScreenEntry(index, { excludeIds: entry ? [entry.id] : [] });
+    }
+    if (next) {
+      setScreenAssignment(index, next.id, 'auto-fallback');
+      saveSoon();
+      entry = next;
+    } else {
+      entry = null;
+    }
+  }
+  if (!entry) return { hops: [], label: 'direct', entry: null };
+
+  const short = `Screen ${index + 1}: ${entry.origin === 'free' ? 'Free' : 'Custom'} ${protocolLabel(entry.protocol)} ${entry.host}:${entry.port}`;
+  return { hops: hopsForEntry(entry), label: short, entry };
+}
+
+async function resolveBridgeRoute(screenId = null) {
   await initPool();
+  if (screenId !== null) return resolveScreenRoute(screenId);
   const id = state.settings.activeId;
   if (id === 'direct') return { hops: [], label: 'direct', entry: null };
-
-  if (id === 'tor') {
-    const tor = await detectTor(true);
-    if (!tor.available) {
-      throw new Error(`Tor SOCKS5 is not listening on 127.0.0.1:${TOR_PORTS.join(' or ')}`);
-    }
-    let circuits = state.tor.circuits.filter((c) => c.exitIp);
-    if (!circuits.length) {
-      await raceTorCircuits().catch(() => {});
-      circuits = state.tor.circuits.filter((c) => c.exitIp);
-      if (!circuits.length) throw new Error('Tor circuits failed to build; check the Tor log.');
-    }
-    const circuit = circuits[torCursor++ % circuits.length];
-    return {
-      hops: [{
-        protocol: 'socks5',
-        host: '127.0.0.1',
-        port: tor.port,
-        username: circuit.username,
-        password: circuit.password,
-      }],
-      label: 'Tor',
-      entry: null,
-    };
-  }
+  if (id === 'tor') return torRoute();
 
   let entry = id ? state.entries.find((e) => e.id === id) || null : null;
   if (!entry || (!isUsable(entry) && state.settings.autoSwitch)) {
@@ -1424,7 +2146,7 @@ async function resolveBridgeRoute() {
       next = pickUsable(entry?.id ?? null);
     }
     if (next) {
-      state.settings.activeId = next.id;
+      setActiveRoute(next.id);
       saveSoon();
       entry = next;
     } else {
@@ -1437,12 +2159,40 @@ async function resolveBridgeRoute() {
   return { hops: hopsForEntry(entry), label: short, entry };
 }
 
-async function openRouteTunnel(host, port) {
-  const route = await resolveBridgeRoute();
-  try {
-    const tunnel = await openChain(route.hops, host, port, {
-      timeoutMs: route.hops.length ? 20000 : 15000,
+function dialDirect(host, port, timeoutMs = 15000) {
+  return new Promise((resolve, reject) => {
+    const socket = net.connect({ host, port });
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      socket.destroy();
+      reject(new Error(`direct connect to ${host}:${port} timed out`));
+    }, timeoutMs);
+    socket.once('connect', () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      socket.pause();
+      resolve(socket);
     });
+    socket.once('error', (err) => {
+      clearTimeout(timer);
+      if (settled) return;
+      settled = true;
+      reject(err);
+    });
+  });
+}
+
+async function openRouteTunnel(host, port, screenId = null) {
+  const route = await resolveBridgeRoute(screenId);
+  try {
+    // Direct means "no proxy hops": dial the target itself.
+    const tunnel = route.hops.length
+      ? await openChain(route.hops, host, port, { timeoutMs: 20000 })
+      : await dialDirect(host, port, 15000);
+    trackTunnel(tunnelScope(screenId), tunnel);
     // A successful tunnel resets the consecutive-failure counter for the entry.
     if (route.entry && (route.entry.failCount || route.entry.error)) {
       route.entry.failCount = 0;
@@ -1451,7 +2201,7 @@ async function openRouteTunnel(host, port) {
     }
     return { tunnel, route };
   } catch (err) {
-    noteBridgeFailure(route.entry || null, err);
+    noteBridgeFailure(route.entry || null, err, screenId);
     const wrapped = new Error(`Proxy pool (${route.label}): ${describeError(err)}`);
     wrapped.statusCode = 502;
     throw wrapped;
@@ -1558,11 +2308,12 @@ function pipeSockets(a, b) {
   a.on('error', kill);
   b.on('error', kill);
   a.on('close', () => b.destroy());
+  b.on('close', () => a.destroy());
   a.pipe(b);
   b.pipe(a);
 }
 
-async function handleBridgeClient(client) {
+async function handleBridgeClient(client, screenId = null) {
   client.on('error', () => {});
   client.setNoDelay?.(true);
   bridgeStats.connections += 1;
@@ -1595,7 +2346,7 @@ async function handleBridgeClient(client) {
     }
     let routed;
     try {
-      routed = await openRouteTunnel(hp.host, hp.port);
+      routed = await openRouteTunnel(hp.host, hp.port, screenId);
     } catch (err) {
       writeHttpError(client, err.statusCode || 502, err.message || 'Proxy pool could not reach the target.');
       return;
@@ -1646,7 +2397,7 @@ async function handleBridgeClient(client) {
 
   let routed;
   try {
-    routed = await openRouteTunnel(host, port);
+    routed = await openRouteTunnel(host, port, screenId);
   } catch (err) {
     writeHttpError(client, err.statusCode || 502, err.message || 'Proxy pool could not reach the target.');
     return;
@@ -1685,15 +2436,25 @@ export async function startBridge() {
       resolve();
     });
   });
+  // Screen bridges are started on demand by attachScreen().
   return bridgeInfo();
 }
 
 export async function stopBridge() {
-  if (!bridgeServer) return;
-  const server = bridgeServer;
+  await Promise.all(screenBridgeStarting.filter(Boolean));
+  const servers = [];
+  if (bridgeServer) servers.push(bridgeServer);
   bridgeServer = null;
   bridgeListening = false;
-  await new Promise((resolve) => server.close(() => resolve()));
+  for (let i = 0; i < MAX_SCREENS; i++) {
+    if (screenBridgeServers[i]) {
+      servers.push(screenBridgeServers[i]);
+      screenBridgeServers[i] = null;
+    }
+    delete screenBridgeErrors[i];
+  }
+  for (const scope of [...routeTunnels.keys()]) cutTunnels(scope);
+  await Promise.all(servers.map((server) => new Promise((resolve) => server.close(() => resolve()))));
 }
 
 export function getBridgeInfo() {

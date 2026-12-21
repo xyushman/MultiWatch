@@ -1,2 +1,4 @@
 deploy/*.sh text eol=lf
+deploy/lightning/*.sh text eol=lf
 deploy/systemd/* text eol=lf
+Dockerfile text eol=lf

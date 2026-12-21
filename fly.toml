@@ -1,0 +1,52 @@
+# Fly.io deployment for Multiwatch loop mode.
+#
+#   fly apps create <your-app-name>        # change `app` below to match
+#   fly volumes create mwdata --size 1 --region bom
+#   fly secrets set MW_VIDEO='https://youtu.be/<id>'
+#   fly deploy
+#
+# Costs, checked 2026-12-20: shared-cpu-2x 2GB $13.39/month, 1GB volume
+# $0.15/month, egress is negligible because video is inbound. The Free plan
+# covers $5/month once a card is added ($1 without one), so expect about
+# $8.5/month out of pocket. See deploy/fly.md.
+
+app = "multiwatch-loop"
+primary_region = "bom"
+
+[build]
+  dockerfile = "Dockerfile"
+
+[env]
+  PORT = "8787"
+  HOST = "0.0.0.0"
+  MULTIWATCH_BRIDGE_PORT = "8899"
+  MULTIWATCH_POOL_FILE = "/data/proxy-pool.json"
+  MULTIWATCH_DATA_FILE = "/data/state.json"
+  MW_PROXIES = "15"
+  MW_RETRY = "15"
+  MW_NO_SANDBOX = "1"
+  MW_PROFILE_DIR = "/tmp/multiwatch-kiosk"
+
+[[mounts]]
+  source = "mwdata"
+  destination = "/data"
+
+[[vm]]
+  cpu_kind = "shared"
+  cpus = 2
+  memory_mb = 2048
+
+[http_service]
+  internal_port = 8787
+  force_https = true
+  auto_stop_machines = false
+  auto_start_machines = true
+  min_machines_running = 1
+  processes = ["app"]
+
+  [[http_service.checks]]
+    interval = "30s"
+    timeout = "5s"
+    grace_period = "30s"
+    method = "GET"
+    path = "/api/health"

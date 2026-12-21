@@ -1,5 +1,9 @@
 # Free host for 24/7 loop mode — recommendation
 
+Full survey of every free option (VMs, PaaS, sandboxes, VPS operators, CI):
+[free-hosts-catalog.md](free-hosts-catalog.md). Step-by-step Oracle setup and
+keep-it-free rules: [oracle-free.md](oracle-free.md).
+
 Pick **Oracle Cloud Infrastructure Always Free — Ampere A1 (`VM.Standard.A1.Flex`)**.
 It is a real always-on Linux VM, not a sleeping PaaS container, and it includes
 enough outbound transfer for continuous streaming.
@@ -144,3 +148,91 @@ If Oracle reclaims the instance or you need guaranteed uptime later, a paid
 tiny VPS (e.g. Hetzner CAX11-class ARM, ~€4–6/month) or converting the Oracle
 account to Pay As You Go while keeping within Always Free limits is the next
 step.
+
+## If Oracle is blocked (card, capacity, signup)
+
+Realistic minimum for this workload is **2 GB RAM**; 4 GB is comfortable. Below
+2 GB, headless Chromium plus the Node server will swap or OOM on a 720p stream,
+which rules out every 512 MB–1 GB free tier for real use. All of the following
+are time-boxed — none runs forever for free:
+
+1. **Azure for Students** — $100 credit per year, no card, renews while you are
+   enrolled. A `Standard_B2pls_v2` (2 vCPU / 4 GB) is roughly $30–35/month at
+   pay-as-you-go rates, so the credit is about three months of 24/7 or a year of
+   occasional use. Check the Azure pricing calculator for your region.
+2. **GitHub Student Developer Pack** — DigitalOcean $200 (about 10 months of a
+   2 GB / 1 vCPU droplet) and Heroku $13/month for 24 months. A card is still
+   required for identity even when credit covers usage.
+3. **Alibaba Cloud ECS free trial** — 3 months for new accounts; specs vary by
+   region (2 vCPU / 2 GB is typical). Fine for a short test, not a permanent
+   host.
+4. **Azure free account** — $200 for 30 days plus 12 months of select free
+   services. The 12-month VM allowance is a 1 GB `B1s`: Chromium needs
+   low-memory flags and 480p, and it will be slow.
+5. **Google Cloud** — $300 for 90 days. The always-free `e2-micro` is 1 GB RAM
+   with 1 GB/month egress, so it cannot stream.
+6. **AWS** — up to $200 over 6 months; the account closes at 6 months or when
+   the credits end.
+
+**The only free option that never expires is hardware you already own.** A used
+thin client or mini PC (HP t630/t640 class, 4–8 GB) costs about ₹2,000–4,000 and
+draws 10–15 W, roughly ₹60–110/month of electricity in India — less than a
+coffee. A Raspberry Pi 5 with 4 GB is about ₹5,000–6,000. Run `npm run wall:pool`
+on Windows or `deploy/vps-loop.sh` on Ubuntu; the launcher already blocks sleep.
+A residential IP is also less likely to be challenged by YouTube than a
+datacenter IP.
+
+## No credit card at all
+
+Only three doors exist. Ranked by whether they can actually run the wall:
+
+1. **Azure for Students** — no card, verified with a school email, $100 credit
+   per year that renews while enrolled, plus 12 months of free monthly service
+   amounts. A 2 vCPU / 4 GB `Standard_B2pls_v2` runs about $30–35/month, so the
+   credit is roughly three months of 24/7 per year. Requires an active student
+   email.
+2. **Oracle with a debit card** — Oracle asks for a card for *identity*, not
+   payment: a Visa/Mastercard debit card with international transactions enabled
+   normally passes the ~$1 authorization, which is refunded. Nothing is charged
+   while usage stays inside Always Free limits. This is the only route to a
+   permanent free VM.
+3. **Your own PC, mini PC, or Raspberry Pi** — no signup, no card, no expiry.
+   `npm run wall:pool` on Windows or `deploy/vps-loop.sh` on Ubuntu.
+
+Checked and rejected for this workload: **IBM LinuxONE Community Cloud** (free,
+no card, 120 days, but s390x — Chrome for Testing has no s390x build),
+**GitHub Codespaces** (60 core-hours/month), **Google Colab / Kaggle** (session
+limits, no persistent server), **Railway / Render** (0.5 GB RAM cap, sleep).
+Student Pack credits still require a payment method on the provider side
+(DigitalOcean, Heroku) for identity, so they are not a no-card route.
+
+## New find: Lightning AI Studio (no card, 16 GB RAM)
+
+Checked 2026-12-20 on <https://lightning.ai/pricing>:
+
+- **Free plan, $0, no credit card.** A phone number is required (anti-abuse).
+- **One CPU Studio at a time, 16 GB RAM**, 50 GB persistent storage, 32-core
+  pay-as-you-go available. That is more RAM than any other no-card tier by an
+  order of magnitude, and the Studio does not sleep on idle.
+- **Catch:** free Studios "run 24/7 but require restart every 4 hours". A
+  restart ends the processes, so the wall must be relaunched afterwards.
+
+Making it actually 24/7 needs two pieces, neither verified without an account:
+
+1. **An external trigger** — Lightning exposes a CLI/API to start a Studio, so a
+   free scheduled GitHub Actions job on a public repo (no card) can start it
+   every ~3h50m.
+2. **A startup hook inside the Studio** — a script that runs the Node server and
+   the kiosk browser when the Studio starts. Whether a free Studio allows
+   `apt`, a user-level systemd unit, or a start hook is untested.
+
+Risks: the free tier is aimed at students/hobbyists and they police abuse, so a
+24/7 video stream may be treated as misuse; a suspension takes the wall with it.
+
+**Second new option: Evolution Host free VPS** — 16 GB RAM / 8 cores free in
+exchange for a backlink on a website you own, application-based, no card. Only
+useful if you already run a site.
+
+**Third: Hax.co.id / Woiden.id** — free IPv6 NAT VPS, no card, renewable on a
+schedule. Roughly 1 GB RAM and IPv6-only, so it fails the browser bar and the
+IPv4 proxy bridge.

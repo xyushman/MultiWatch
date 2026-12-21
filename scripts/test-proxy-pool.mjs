@@ -248,7 +248,7 @@ function connectViaBridge(bridgePort, targetHost, targetPort, requestPath) {
         const head = buffer.subarray(0, index).toString('latin1');
         buffer = buffer.subarray(index + 4);
         if (!/^HTTP\/1\.1 200/.test(head)) {
-          return settle(reject, new Error(`CONNECT failed: ${head.split('\r\n')[0]}`));
+          return settle(reject, new Error(`CONNECT failed: ${head.split('\r\n')[0]} ${buffer.toString('utf8').trim()}`));
         }
         stage = 'response';
         socket.write(`GET ${requestPath} HTTP/1.1\r\nHost: ${targetHost}:${targetPort}\r\nConnection: close\r\n\r\n`);
@@ -268,6 +268,32 @@ function connectViaBridge(bridgePort, targetHost, targetPort, requestPath) {
       }
     });
     socket.on('error', (error) => {
+      clearTimeout(timer);
+      reject(error);
+    });
+  });
+}
+
+function openBridgeTunnel(bridgePort, targetHost, targetPort) {
+  return new Promise((resolve, reject) => {
+    const socket = net.connect({ host: '127.0.0.1', port: bridgePort }, () => {
+      socket.write(`CONNECT ${targetHost}:${targetPort} HTTP/1.1\r\nHost: ${targetHost}:${targetPort}\r\n\r\n`);
+    });
+    const timer = setTimeout(() => {
+      socket.destroy();
+      reject(new Error('bridge CONNECT timed out'));
+    }, 5000);
+    socket.once('data', (chunk) => {
+      clearTimeout(timer);
+      const head = chunk.toString('latin1');
+      if (!/^HTTP\/1\.1 200/.test(head)) {
+        socket.destroy();
+        reject(new Error(`CONNECT failed: ${head.split('\r\n')[0]}`));
+        return;
+      }
+      resolve(socket);
+    });
+    socket.once('error', (error) => {
       clearTimeout(timer);
       reject(error);
     });
@@ -300,6 +326,33 @@ const bridgeProbe = net.createServer();
 const bridgePort = await listen(bridgeProbe);
 await closeServer(bridgeProbe);
 
+// Windows can reserve arbitrary port ranges (Hyper-V/WinNAT), so probe for a
+// base where the first screen bridge ports are actually bindable.
+async function findFreeScreenBase(count = 2) {
+  for (let attempt = 0; attempt < 80; attempt++) {
+    const base = 20000 + Math.floor(Math.random() * 30000);
+    const opened = [];
+    let ok = true;
+    for (let i = 0; i < count; i++) {
+      try {
+        const server = net.createServer();
+        await new Promise((resolve, reject) => {
+          server.once('error', reject);
+          server.listen(base + i, '127.0.0.1', resolve);
+        });
+        opened.push(server);
+      } catch {
+        ok = false;
+        break;
+      }
+    }
+    await Promise.all(opened.map((server) => new Promise((resolve) => server.close(resolve))));
+    if (ok) return base;
+  }
+  throw new Error('no free screen bridge port base found');
+}
+const screenBridgeBase = await findFreeScreenBase();
+
 const poolFile = path.join(os.tmpdir(), `multiwatch-pool-test-${process.pid}.json`);
 await fs.rm(poolFile, { force: true });
 
@@ -309,7 +362,9 @@ process.env.MULTIWATCH_PROBE_HTTPS = '0';
 process.env.MULTIWATCH_WARP_PORT = String(noAuthSocksPort);
 process.env.MULTIWATCH_TOR_PORTS = String(torSocksPort);
 process.env.MULTIWATCH_BRIDGE_PORT = String(bridgePort);
+process.env.MULTIWATCH_SCREEN_BRIDGE_BASE = String(screenBridgeBase);
 process.env.MULTIWATCH_POOL_FILE = poolFile;
+process.env.MULTIWATCH_SCREEN_CHANGE_COOLDOWN_MS = '250';
 process.env.MULTIWATCH_ALLOW_PRIVATE_FREE = '1';
 
 const realFetch = globalThis.fetch;
@@ -569,12 +624,126 @@ try {
   // Cycle must not touch custom entries.
   assert.equal(snap.entries.filter((e) => e.origin === 'custom').length, 3);
 
-  // Persistence: pool file holds entries + settings.
+  // ── 4. Per-screen proxies + client signaling ─────────────────────────────
+  snap = await pool.getSnapshot();
+  assert.equal(snap.screens.list.length, 60);
+  assert.equal(snap.screens.assigned, 0);
+  const sharedBefore = snap.activeId;
+
+  // Attach screen 1 (index 0): starts its own bridge, assigns a proxy, seeds
+  // the video key without rotating.
+  const a0 = await pool.attachScreen(0, { videoKey: 'yt:aaa' });
+  assert.equal(a0.screen, 1);
+  assert.equal(a0.index, 0);
+  assert.equal(a0.bridge.running, true, a0.bridge.error || 'screen bridge did not start');
+  assert.equal(a0.bridge.port, screenBridgeBase);
+  assert.equal(a0.rotated, false);
+  assert.ok(a0.assignment.id && a0.assignment.id !== 'direct' && a0.assignment.id !== 'tor');
+  const screen0Id = a0.assignment.id;
+
+  // Re-attaching (page reload) must not rotate or reassign.
+  const a0again = await pool.attachScreen(0, { videoKey: 'yt:aaa' });
+  assert.equal(a0again.assignment.id, screen0Id);
+
+  // Screen 2 gets its own entry and its own bridge port.
+  const a1 = await pool.attachScreen(1, { videoKey: 'yt:bbb' });
+  assert.equal(a1.bridge.running, true, a1.bridge.error || 'screen 2 bridge did not start');
+  assert.equal(a1.bridge.port, screenBridgeBase + 1);
+  assert.ok(a1.assignment.id);
+  assert.notEqual(a1.assignment.id, screen0Id, 'screens must not share a proxy entry');
+
+  snap = await pool.getSnapshot();
+  assert.equal(snap.screens.assigned, 2);
+  assert.equal(snap.screens.list[0].id, screen0Id);
+  assert.equal(snap.screens.list[1].id, a1.assignment.id);
+  assert.equal(snap.bridge.screenBridges[0].running, true);
+  assert.equal(snap.bridge.screenBridges[1].running, true);
+
+  // Traffic through each screen's own bridge reaches the target.
+  const via0 = await connectViaBridge(a0.bridge.port, '127.0.0.1', targetPort, '/screen-0');
+  assert.equal(via0.ip, '203.0.113.10');
+  const via1 = await connectViaBridge(a1.bridge.port, '127.0.0.1', targetPort, '/screen-1');
+  assert.equal(via1.ip, '203.0.113.10');
+  assert.ok(seen.includes('GET /screen-0') && seen.includes('GET /screen-1'));
+
+  // Same videoKey is a no-op (no rotation, no re-mount spam).
+  let change = await pool.signalScreenVideoChange(0, { videoKey: 'yt:aaa' });
+  assert.equal(change.rotated, false);
+  assert.equal(change.reason, 'same-video');
+  assert.equal(change.assignment.id, screen0Id);
+
+  // A new video on screen 1 rotates only screen 1's proxy and leaves the
+  // shared wall route and the other screen alone.
+  change = await pool.signalScreenVideoChange(0, { videoKey: 'yt:new' });
+  assert.equal(change.rotated, true, change.reason);
+  assert.equal(change.changed, true);
+  assert.notEqual(change.assignment.id, screen0Id);
+  snap = await pool.getSnapshot();
+  assert.equal(snap.activeId, sharedBefore, 'shared wall route must not move');
+  assert.equal(snap.screens.list[1].id, a1.assignment.id, 'screen 2 must not rotate');
+  assert.equal(snap.screens.list[0].signal.videoKey, 'yt:new');
+  assert.equal(snap.screens.list[0].signal.lastReason, 'video-change');
+  assert.ok(snap.screens.list[0].signal.lastRotateAt);
+  assert.ok(snap.screenLog.some((entry) => entry.screen === 1 && entry.reason === 'video-change'));
+
+  // Duplicate signal for the same new key is a no-op.
+  const duplicate = await pool.signalScreenVideoChange(0, { videoKey: 'yt:new' });
+  assert.equal(duplicate.rotated, false);
+  assert.equal(duplicate.reason, 'same-video');
+  assert.equal(duplicate.assignment.id, change.assignment.id);
+
+  // Rapid flip right after a rotation hits the cooldown (reload loops can't
+  // churn proxies / views).
+  const rapid = await pool.signalScreenVideoChange(0, { videoKey: 'yt:aaa' });
+  assert.equal(rapid.rotated, false);
+  assert.equal(rapid.reason, 'cooldown');
+  assert.equal(rapid.assignment.id, change.assignment.id);
+
+  // Rotating a screen drops that screen's open tunnels (so the next request
+  // opens a fresh connection through the new proxy) without touching others.
+  const held0 = await openBridgeTunnel(a1.bridge.port, '127.0.0.1', targetPort);
+  const heldClosed = new Promise((resolve) => held0.once('close', () => resolve(true)));
+  const change1 = await pool.signalScreenVideoChange(1, { videoKey: 'yt:ccc' });
+  assert.equal(change1.rotated, true, change1.reason);
+  assert.notEqual(change1.assignment.id, a1.assignment.id);
+  const cut = await Promise.race([
+    heldClosed,
+    new Promise((resolve) => setTimeout(() => resolve(false), 2000)),
+  ]);
+  assert.equal(cut, true, 'screen rotation must drop the old screen tunnels');
+
+  // Selecting a screen route directly and switching it to direct works.
+  snap = await pool.selectScreenEgress(0, 'direct');
+  assert.equal(snap.screens.list[0].kind, 'direct');
+  const directVia = await connectViaBridge(a0.bridge.port, '127.0.0.1', targetPort, '/screen-direct');
+  assert.equal(directVia.ip, '203.0.113.10');
+  assert.ok(seen.includes('GET /screen-direct'));
+  // Moving off an explicit direct route is not allowed by rotation (it stays
+  // pinned until selected again). Wait out the change cooldown first.
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  const pinned = await pool.signalScreenVideoChange(0, { videoKey: 'yt:bbb' });
+  assert.equal(pinned.rotated, false);
+  assert.equal(pinned.reason, 'fixed-route');
+  snap = await pool.getSnapshot();
+  assert.equal(snap.screens.list[0].kind, 'direct');
+
+  // A window reopened with a video the server has not seen yet keeps the old
+  // key on attach (so the client's change signal rotates) instead of silently
+  // skipping the rotation.
+  const reopened = await pool.attachScreen(0, { videoKey: 'yt:changed-while-closed' });
+  assert.equal(reopened.pendingChange, true);
+  assert.equal(reopened.videoKey, 'yt:bbb');
+  assert.equal(reopened.rotated, false);
+
+  // Persistence: pool file holds entries + settings + per-screen state.
   await pool.flushPool();
   const saved = JSON.parse(await fs.readFile(poolFile, 'utf8'));
   assert.equal(saved.entries.length, snap.entries.length);
   assert.equal(saved.settings.warpForCustom, true);
   assert.equal(saved.settings.autoHarvest, true);
+  assert.equal(saved.screens['1'], snap.screens.list[1].id);
+  assert.equal(saved.screens['0'], 'direct');
+  assert.equal(saved.screenSignals['0'].videoKey, 'yt:bbb');
 
   // Remove one entry.
   const removedId = freeEntries[0].id;
@@ -583,7 +752,7 @@ try {
   snap = await pool.getSnapshot();
   assert.equal(snap.entries.length, 4);
 
-  console.log('proxy pool tests passed: 3 custom entries, WARP chain, 4 Tor circuits, auto-switch, harvest, persistence');
+  console.log('proxy pool tests passed: 3 custom entries, WARP chain, 4 Tor circuits, auto-switch, harvest, per-screen bridges + rotation guard, persistence');
 } finally {
   if (bridgeStarted) await poolStop();
   globalThis.fetch = realFetch;

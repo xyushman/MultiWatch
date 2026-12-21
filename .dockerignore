@@ -1,0 +1,13 @@
+# Never copy local state, build output or credentials into the image.
+.git
+.gitignore
+.planning
+.vscode
+.browser
+node_modules
+dist
+data
+*.log
+*.tgz
+*.tar
+*.deb
