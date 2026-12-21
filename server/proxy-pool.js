@@ -37,6 +37,16 @@ const TOR_PORTS = (process.env.MULTIWATCH_TOR_PORTS || '9150,9050')
 if (!TOR_PORTS.length) TOR_PORTS.push(9150, 9050);
 // Test-only escape hatch: lets the harvest test use local mock proxies.
 const ALLOW_PRIVATE_FREE = process.env.MULTIWATCH_ALLOW_PRIVATE_FREE === '1';
+// Every verified proxy must complete a certificate-validated TLS handshake to
+// this host through the proxy. Free proxies that intercept HTTPS (frequently
+// Google/YouTube, to rewrite or inject pages) break every browser request with
+// ERR_CERT_AUTHORITY_INVALID even though a plain exit-IP probe succeeds. Set
+// MULTIWATCH_TLS_CHECK_HOST to another hostname, or empty to disable (not
+// recommended: the kiosk Chromium then fails on MITM proxies).
+const TLS_CHECK_HOST = process.env.MULTIWATCH_TLS_CHECK_HOST === undefined
+  ? 'www.youtube.com'
+  : String(process.env.MULTIWATCH_TLS_CHECK_HOST).trim();
+const tlsCheck = TLS_CHECK_HOST ? { verifyTlsHost: TLS_CHECK_HOST } : {};
 
 // Per-screen proxies: every screen index (0..MAX_SCREENS-1) is its own
 // browser window with its own bridge port (SCREEN_BRIDGE_BASE + index) and
@@ -495,7 +505,7 @@ async function verifyEntry(entry, { timeoutMs = 9000 } = {}) {
         throw err;
       }
     }
-    const probe = await probeThroughHops(hopsForEntry(entry), { timeoutMs });
+    const probe = await probeThroughHops(hopsForEntry(entry), { timeoutMs, ...tlsCheck });
     const geo = await lookupGeo(probe.exitIp);
     entry.status = 'ok';
     entry.latencyMs = probe.latencyMs;
@@ -804,7 +814,7 @@ async function testCandidate(candidate, timeoutMs) {
         port: candidate.port,
         username: null,
         password: null,
-      }], { timeoutMs: each });
+      }], { timeoutMs: each, ...tlsCheck });
       return { protocol: attempt.protocol, probe };
     } catch (err) {
       lastError = err;
@@ -1366,7 +1376,7 @@ async function runTorRace(count, timeoutMs) {
     const hop = { protocol: 'socks5', host: '127.0.0.1', port: tor.port, username, password };
     tasks.push((async () => {
       try {
-        const probe = await probeThroughHops([hop], { timeoutMs });
+        const probe = await probeThroughHops([hop], { timeoutMs, ...tlsCheck });
         return { ok: true, username, password, exitIp: probe.exitIp, latencyMs: probe.latencyMs, checkedAt: Date.now() };
       } catch (err) {
         return { ok: false, username, password, error: describeError(err) };

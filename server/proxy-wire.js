@@ -660,19 +660,79 @@ function decodeChunked(text) {
 }
 
 /**
+ * Opens a fresh chain to `host:443` and completes a real, certificate-validated
+ * TLS handshake for `host`. Free proxies often inject their own certificate to
+ * rewrite HTTPS (Google/YouTube especially); such a proxy passes a plain
+ * exit-IP probe but makes browsers fail every HTTPS request with
+ * ERR_CERT_AUTHORITY_INVALID. Rejecting it here keeps those proxies out of the
+ * pool before they are assigned to a bridge.
+ */
+async function verifyOriginTls(hops, host, timeoutMs, port = 443) {
+  let socket = null;
+  let tlsSocket = null;
+  try {
+    socket = await openChain(hops, host, port, { timeoutMs });
+    tlsSocket = await new Promise((resolve, reject) => {
+      const options = { socket, rejectUnauthorized: true, ALPNProtocols: ['http/1.1'] };
+      if (host && !net.isIP(host)) options.servername = host;
+      const secure = tls.connect(options);
+      let settled = false;
+      const finish = (err) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (err) {
+          secure.destroy();
+          reject(err);
+        } else {
+          resolve(secure);
+        }
+      };
+      const timer = setTimeout(() => finish(new Error(`TLS check timed out`)), Math.max(1, timeoutMs));
+      secure.once('secureConnect', () => finish(null));
+      secure.once('error', finish);
+    });
+  } catch (err) {
+    const message = String(err && err.message ? err.message : err);
+    const wrapped = new Error(`TLS certificate rejected for ${host}: ${message}`);
+    wrapped.code = 'EPROXY_TLS';
+    throw wrapped;
+  } finally {
+    try {
+      tlsSocket?.destroy();
+    } catch { /* already closed */ }
+    if (socket && socket !== tlsSocket) {
+      try {
+        socket.destroy();
+      } catch { /* already closed */ }
+    }
+  }
+}
+
+/**
  * Requests the exit-IP echo service through the given hop chain.
  * Tries HTTPS first (CONNECT / SOCKS5 to :443), falls back to HTTP.
+ * When `verifyTlsHost` is set, the HTTPS probe validates the certificate
+ * chain for that host through the same proxy and rejects proxies that
+ * intercept/rewrite TLS (`EPROXY_TLS`), instead of silently falling back.
  * Returns { exitIp, latencyMs } or throws.
  */
-export async function probeThroughHops(hops, { timeoutMs = 9000 } = {}) {
+export async function probeThroughHops(hops, { timeoutMs = 9000, verifyTlsHost = null } = {}) {
   const target = probeTarget();
   const started = Date.now();
   const deadline = started + Math.max(1, timeoutMs);
   const attempts = [];
   if (target.allowHttps) attempts.push({ tls: true, port: target.httpsPort });
   attempts.push({ tls: false, port: target.httpPort });
+  // Tests point the probe at a local HTTP mock; there is no real origin to
+  // validate in that setup. Production probes always validate the real origin.
+  const tlsCheckEnabled = Boolean(verifyTlsHost)
+    && target.allowHttps
+    && process.env.MULTIWATCH_PROBE_HTTPS !== '0'
+    && !process.env.MULTIWATCH_PROBE_HTTPS_PORT;
 
   let lastError = null;
+  let tlsChecked = false;
   for (const attempt of attempts) {
     const remaining = deadline - Date.now();
     if (remaining <= 0) break;
@@ -682,7 +742,11 @@ export async function probeThroughHops(hops, { timeoutMs = 9000 } = {}) {
       socket = await openChain(hops, target.host, attempt.port, { timeoutMs: Math.min(remaining, timeoutMs) });
       reqSocket = socket;
       if (attempt.tls) {
-        reqSocket = await tlsUpgrade(socket, target.host, Math.max(1, deadline - Date.now()));
+        reqSocket = await tlsUpgrade(socket, target.host, Math.max(1, deadline - Date.now()), { rejectUnauthorized: true });
+      }
+      if (tlsCheckEnabled && !tlsChecked) {
+        await verifyOriginTls(hops, verifyTlsHost, Math.max(1, deadline - Date.now()));
+        tlsChecked = true;
       }
       const res = await httpGetOverSocket(reqSocket, {
         host: target.host,
@@ -697,6 +761,10 @@ export async function probeThroughHops(hops, { timeoutMs = 9000 } = {}) {
       if (!exitIp) throw new Error('probe returned no IP address');
       return { exitIp, latencyMs: Date.now() - started };
     } catch (err) {
+      if (err && err.code === 'EPROXY_TLS') {
+        lastError = err;
+        break;
+      }
       lastError = err;
     } finally {
       try {
