@@ -1,17 +1,25 @@
 # Fly.io deployment for Multiwatch loop mode.
 #
-#   fly apps create <your-app-name>        # change `app` below to match
-#   fly volumes create mwdata --size 1 --region bom
-#   fly secrets set MW_VIDEO='https://youtu.be/<id>'
-#   fly deploy
+# This file matches the existing `multiwatch` app in `iad` (Ashburn):
+# one always-on Machine, one 1 GB `mwdata` volume mounted at /data.
+#
+# First deploy:
+#   fly volumes create mwdata -a multiwatch --region iad --size 1 --yes
+#   fly secrets set MW_VIDEO='https://youtu.be/<id>' -a multiwatch
+#   fly deploy -a multiwatch
+#
+# If Fly says "needs volumes with name 'mwdata' ... iad=2", the app has two
+# Machines (the Fly launch default). A single looping wall needs one:
+#   fly scale count 1 -a multiwatch --region iad
+#   fly volumes create mwdata -a multiwatch --region iad --size 1 --yes
 #
 # Costs, checked 2026-12-20: shared-cpu-2x 2GB $13.39/month, 1GB volume
 # $0.15/month, egress is negligible because video is inbound. The Free plan
 # covers $5/month once a card is added ($1 without one), so expect about
 # $8.5/month out of pocket. See deploy/fly.md.
 
-app = "multiwatch-loop"
-primary_region = "bom"
+app = "multiwatch"
+primary_region = "iad"
 
 [build]
   dockerfile = "Dockerfile"

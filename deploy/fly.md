@@ -33,19 +33,56 @@ If you want a genuinely free 24/7 host, use Oracle Always Free
 
 ## Deploy
 
+The repo's `fly.toml` targets the existing app name `multiwatch` in `iad`. If
+you use another app name, change `app` and `primary_region` first.
+
 ```bash
 fly auth login
-fly apps create multiwatch-loop          # name must be globally unique; edit fly.toml
-fly volumes create mwdata --size 1 --region bom
-fly secrets set MW_VIDEO='https://www.youtube.com/watch?v=<id>'
-fly deploy
+fly apps create multiwatch               # skip if the app already exists
+fly volumes create mwdata -a multiwatch --region iad --size 1 --yes
+fly secrets set MW_VIDEO='https://www.youtube.com/watch?v=<id>' -a multiwatch
+fly deploy -a multiwatch
 ```
 
 `fly.toml` in the repo root sets the 2 GB machine, the `/data` mount, the
 health check on `/api/health`, and `min_machines_running = 1` so the Machine
-never scales to zero. Change `primary_region` (`bom` Mumbai, `del` Delhi, `sin`
-Singapore, `fra` Frankfurt, `iad` Ashburn) and create the volume in the same
-region.
+never scales to zero. Change `primary_region` (`iad` Ashburn, `bom` Mumbai,
+`del` Delhi, `sin` Singapore, `fra` Frankfurt) and create the volume in the
+same region.
+
+### "needs volumes with name 'mwdata' ... iad=2"
+
+Fly creates **one volume per Machine**. This error means the app currently has
+two Machines in `iad` (the Fly launch default for high availability), while
+only one `mwdata` volume exists. A single looping wall is one Chromium, one
+proxy pool and one local JSON state file — two Machines would duplicate the
+video, double the cost and keep two separate proxy pools.
+
+Scale to one Machine and create the matching volume, then deploy:
+
+```bash
+fly scale count 1 -a multiwatch --region iad
+fly volumes create mwdata -a multiwatch --region iad --size 1 --yes
+fly deploy -a multiwatch
+```
+
+Check the result before deploying:
+
+```bash
+fly machine list -a multiwatch      # expect one machine in iad
+fly volumes list -a multiwatch      # expect one mwdata volume in iad
+```
+
+If a previous deploy left two `mwdata` volumes, one per old Machine, remove the
+spare only after confirming no Machine is using it:
+
+```bash
+fly volumes list -a multiwatch
+fly volumes destroy <volume-id> -a multiwatch --yes
+```
+
+Do **not** run two Machines against two volumes unless you intentionally want
+two independent walls; the local proxy pool is not shared between Machines.
 
 First deploy builds the image (apt Chromium + `npm ci` + Vite build) in Fly's
 builder — a few minutes. Later deploys reuse layers.
@@ -53,9 +90,9 @@ builder — a few minutes. Later deploys reuse layers.
 ## Verify
 
 ```bash
-fly status
-fly logs
-curl -s https://<app>.fly.dev/api/health; echo
+fly status -a multiwatch
+fly logs -a multiwatch
+curl -s https://multiwatch.fly.dev/api/health; echo
 ```
 
 The wall is at `https://<app>.fly.dev/`. The loop status pill (bottom-left)
@@ -72,12 +109,12 @@ fly ssh console -C 'curl -s -X POST http://127.0.0.1:8787/api/proxies/cycle -H "
 ## Operate
 
 ```bash
-fly secrets set MW_VIDEO='https://youtu.be/<new-id>'   # restarts the Machine
-fly apps restart multiwatch-loop
-fly logs
-fly ssh console                                         # shell in the container
-fly volumes list
-fly apps destroy multiwatch-loop                        # removes Machine + volume
+fly secrets set MW_VIDEO='https://youtu.be/<new-id>' -a multiwatch   # restarts the Machine
+fly apps restart multiwatch
+fly logs -a multiwatch
+fly ssh console -a multiwatch                           # shell in the container
+fly volumes list -a multiwatch
+fly apps destroy multiwatch                             # removes Machine + volume
 ```
 
 The proxy pool and state live on the volume (`/data/proxy-pool.json`,
