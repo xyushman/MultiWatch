@@ -51,6 +51,48 @@ never scales to zero. Change `primary_region` (`iad` Ashburn, `bom` Mumbai,
 `del` Delhi, `sin` Singapore, `fra` Frankfurt) and create the volume in the
 same region.
 
+### Deploy via GitHub
+
+Two GitHub paths exist; both build the same `Dockerfile` and deploy the
+`multiwatch` app in `iad`.
+
+**1. GitHub Actions workflow (recommended, one secret)**
+
+`.github/workflows/fly-deploy.yml` runs on pushes to `main` that touch app,
+server, `Dockerfile` or `fly.toml` files, and on demand from the Actions tab.
+It scales the app to one Machine, creates the `mwdata` volume in `iad` if
+missing (1 GB), then runs `flyctl deploy --remote-only --ha=false`. That fixes
+the `mwdata ... iad=2` and duplicate-Machine failures in one step.
+
+One-time setup: create a deploy token and save it as a repository secret.
+
+```bash
+fly tokens create deploy -a multiwatch --expiry 2160h   # copy the token
+gh secret set FLY_API_TOKEN -R xyushman/MultiWatch      # paste when prompted
+```
+
+Or in the browser: Fly dashboard -> Tokens -> Create deploy token, then GitHub
+repo -> Settings -> Secrets and variables -> Actions -> New repository secret
+named `FLY_API_TOKEN`.
+
+Then trigger it without any commit: GitHub repo -> **Actions** -> **Fly
+Deploy** -> **Run workflow** (branch `main`). Pushes that change app files also
+deploy automatically. If the secret is missing the workflow stays green and
+prints a notice telling you to add it.
+
+**2. Native Fly GitHub integration**
+
+The repo is already connected to the `fly-io[bot]` GitHub app. Pushes that
+change files inside the Docker build context trigger a Fly deploy. The
+integration cannot create volumes or scale Machines for you, so first do these
+once in the Fly dashboard (or with the equivalent CLI commands below):
+
+- **Machines**: keep one Machine in `iad`.
+- **Volumes**: add a 1 GB volume named `mwdata` in `iad`.
+
+After that, push a change to an app file (docs-only pushes are skipped) or use
+the dashboard's Deploy button.
+
 ### "needs volumes with name 'mwdata' ... iad=2"
 
 Fly creates **one volume per Machine**. This error means the app currently has

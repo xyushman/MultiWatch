@@ -1,0 +1,97 @@
+name: Fly Deploy
+
+# Deploy Multiwatch to Fly.io from GitHub.
+#
+# Requires one repository secret:
+#   FLY_API_TOKEN = output of `fly tokens create deploy -a multiwatch`
+#                   (or Fly dashboard -> Tokens -> Create deploy token)
+#
+# Without the secret the workflow stays green and prints a notice instead of
+# failing, so docs/CI pushes are never blocked. Run it from the Actions tab
+# (Fly Deploy -> Run workflow) or by pushing to main.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "Dockerfile"
+      - ".dockerignore"
+      - "package.json"
+      - "package-lock.json"
+      - "index.html"
+      - "vite.config.js"
+      - "public/**"
+      - "src/**"
+      - "server/**"
+      - "deploy/docker-entrypoint.sh"
+      - "deploy/loop-url.mjs"
+      - "fly.toml"
+      - ".github/workflows/fly-deploy.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fly-deploy-multiwatch
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: Deploy multiwatch to Fly.io
+    runs-on: ubuntu-latest
+    env:
+      FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+    steps:
+      - name: Check for FLY_API_TOKEN
+        id: token
+        run: |
+          if [ -z "${FLY_API_TOKEN:-}" ]; then
+            echo "has_token=false" >> "$GITHUB_OUTPUT"
+            echo "::notice title=Fly deploy skipped::Add the FLY_API_TOKEN repository secret to deploy from GitHub. See deploy/fly.md (Deploy via GitHub)."
+          else
+            echo "has_token=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout
+        if: steps.token.outputs.has_token == 'true'
+        uses: actions/checkout@v4
+
+      - name: Set up flyctl
+        if: steps.token.outputs.has_token == 'true'
+        uses: superfly/flyctl-actions/setup-flyctl@master
+
+      - name: Ensure one Machine and mwdata volume in iad
+        if: steps.token.outputs.has_token == 'true'
+        run: |
+          set -euo pipefail
+
+          machines_json=$(flyctl machine list -a multiwatch --json)
+          machine_count=$(printf '%s' "$machines_json" \
+            | jq 'if type == "array" then length else ((.machines // []) | length) end')
+          echo "machines in multiwatch: ${machine_count}"
+          if [ "$machine_count" -gt 1 ]; then
+            # One wall = one Chromium, one proxy pool, one local state file.
+            # Multiple Machines also demand one volume each and fail with
+            # "needs volumes with name 'mwdata' ... iad=2".
+            echo "Scaling multiwatch to one Machine in iad"
+            flyctl scale count 1 -a multiwatch --region iad --yes
+          fi
+
+          volumes_json=$(flyctl volumes list -a multiwatch --json)
+          if ! printf '%s' "$volumes_json" \
+            | jq -e 'if type == "array" then . else (.volumes // []) end
+                     | any(.[]; .name == "mwdata"
+                         and (((.region // "") | tostring) | startswith("iad")))' >/dev/null; then
+            echo "Creating mwdata volume (1 GB, iad)"
+            flyctl volumes create mwdata -a multiwatch --region iad --size 1 --yes
+          else
+            echo "mwdata volume already present in iad"
+          fi
+
+      - name: Deploy
+        if: steps.token.outputs.has_token == 'true'
+        run: |
+          set -euo pipefail
+          flyctl deploy -a multiwatch --config fly.toml --remote-only --ha=false
+          echo "Deployed. Health: https://multiwatch.fly.dev/api/health"
