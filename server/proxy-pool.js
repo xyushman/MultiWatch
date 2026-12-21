@@ -2246,6 +2246,7 @@ const bridgeStats = {
 let bridgeServer = null;
 let bridgeListening = false;
 let bridgeError = null;
+let bridgeRetryTimer = null;
 const screenBridgeServers = new Array(MAX_SCREENS).fill(null);
 const screenBridgeStarting = new Array(MAX_SCREENS).fill(null);
 const screenBridgeErrors = {};
@@ -2717,6 +2718,10 @@ export async function startBridge() {
         : describeError(err);
       bridgeListening = false;
       bridgeServer = null;
+      // A transient bind failure (port still held by the previous container
+      // process, slow network namespace, etc.) must not leave the pool
+      // "offline" until a manual restart: retry in the background.
+      scheduleBridgeRetry();
       resolve();
     });
     server.listen(BRIDGE_PORT, BRIDGE_HOST, () => {
@@ -2731,7 +2736,21 @@ export async function startBridge() {
   return bridgeInfo();
 }
 
+function scheduleBridgeRetry() {
+  if (bridgeRetryTimer || bridgeServer) return;
+  bridgeRetryTimer = setTimeout(() => {
+    bridgeRetryTimer = null;
+    if (bridgeServer) return;
+    startBridge().catch(() => {});
+  }, 5000);
+  bridgeRetryTimer.unref?.();
+}
+
 export async function stopBridge() {
+  if (bridgeRetryTimer) {
+    clearTimeout(bridgeRetryTimer);
+    bridgeRetryTimer = null;
+  }
   await Promise.all(screenBridgeStarting.filter(Boolean));
   const servers = [];
   if (bridgeServer) servers.push(bridgeServer);

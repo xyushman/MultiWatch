@@ -442,6 +442,7 @@
         <template v-else>Proxy bridge</template>
         ·
         <code v-if="snap && snap.bridge.running">{{ snap.bridge.url }}</code>
+        <code v-else-if="!snap && (status === 'loading' || status === 'idle')">connecting…</code>
         <code v-else>offline</code>
         <button
           v-if="snap && authState.configured && authState.authenticated"
