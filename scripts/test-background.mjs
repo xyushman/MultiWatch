@@ -179,11 +179,20 @@ async function main() {
   assert.equal(bg.describeWorkerState({ playback: null }), 'starting');
 
   // ---- Boot disabled, then enable 3 screens ------------------------------
-  const h = makeHarness({ file, profileRoot });
+  const h = makeHarness({ file, profileRoot, options: { lockRetryMs: 10 } });
   const boot = await h.manager.init({ port: 18787 });
   assert.equal(boot.enabled, false);
   assert.equal(boot.browser.available, true);
   assert.equal(h.spawns.length, 0);
+
+  // Stale Chromium singleton locks from a previous container/hostname must be
+  // removed before every spawn, otherwise Chromium exits 21 (PROFILE_IN_USE).
+  const staleLocks = ['SingletonLock', 'SingletonSocket', 'SingletonCookie'];
+  for (let i = 1; i <= 3; i++) {
+    const dir = path.join(profileRoot, `screen-${i}`);
+    await fs.mkdir(dir, { recursive: true });
+    for (const name of staleLocks) await fs.writeFile(path.join(dir, name), 'old-host-1234');
+  }
 
   const enabled = await h.manager.updateConfig({
     enabled: true,
@@ -220,6 +229,15 @@ async function main() {
   }
   assert.equal(enabled.workers.length, 3);
   assert.equal(enabled.workers.filter((w) => w.running).length, 3);
+  for (let i = 1; i <= 3; i++) {
+    const dir = path.join(profileRoot, `screen-${i}`);
+    for (const name of staleLocks) {
+      await assert.rejects(
+        () => fs.access(path.join(dir, name)),
+        `stale ${name} should be removed for screen ${i}`,
+      );
+    }
+  }
   await h.manager.flushSave();
   assert.equal(bg.configFromFile(JSON.parse(await fs.readFile(file, 'utf8'))).screens, 3);
 
@@ -245,10 +263,11 @@ async function main() {
   assert.ok(snap.workers[0].playback.position >= 35.4);
   assert.equal(snap.workers[1].playback.cycles, 1);
   assert.equal(snap.workers[1].playback.lastResult.exitIp, '203.0.113.2');
-  assert.equal(snap.replayEpoch, 1);
+  assert.equal(snap.replayEpoch, 1, 'first cycle reports do not bump the global replay epoch');
+  assert.deepEqual(snap.workers.map((w) => w.screenEpoch), [0, 0, 0]);
 
   // A failed proxy cycle retry must not remount client mirrors; a completed
-  // cycle (cycles increases) bumps the replay epoch once.
+  // cycle (cycles increases) bumps only that screen's replay epoch.
   const failedRetry = await h.manager.report({
     screen: 1,
     session: h.spawns[0].session,
@@ -261,6 +280,7 @@ async function main() {
     lastResult: { ok: false, error: 'no usable proxy', at: Date.now() },
   });
   assert.equal(failedRetry.replayEpoch, 1, 'failed retry keeps the replay epoch');
+  assert.equal(failedRetry.screenEpoch, 0, 'failed retry keeps the screen epoch');
   const cycleAt = Date.now();
   const completedCycle = await h.manager.report({
     screen: 1,
@@ -273,7 +293,11 @@ async function main() {
     cycles: 2,
     lastResult: { ok: true, exitIp: '203.0.113.9', activeTitle: 'Free HTTP', at: cycleAt },
   });
-  assert.equal(completedCycle.replayEpoch, 2, 'completed cycle bumps the replay epoch');
+  assert.equal(completedCycle.replayEpoch, 1, 'a screen cycle does not bump the global epoch');
+  assert.equal(completedCycle.screenEpoch, 1, 'completed cycle bumps that screen epoch');
+  const afterCycle = await h.manager.snapshot();
+  assert.deepEqual(afterCycle.workers.map((w) => w.screenEpoch), [1, 0, 0]);
+  assert.equal(afterCycle.replayEpoch, 1, 'other screens keep the same global epoch');
   // Replayed player plays again for a while before the crash below.
   await h.manager.report({
     screen: 1,
@@ -300,9 +324,14 @@ async function main() {
     (err) => err.statusCode === 400,
   );
 
-  // Replay bump (remount clients) without restarting workers.
+  // Replay bump (remount that screen's clients) without restarting workers.
   const replayed = await h.manager.requestReplay({ screen: 1 });
-  assert.equal(replayed.replayEpoch, 3);
+  assert.equal(replayed.replayEpoch, 1);
+  assert.equal(replayed.workers[0].screenEpoch, 2, 'requestReplay(screen) bumps only that screen');
+  assert.equal(replayed.workers[1].screenEpoch, 0);
+  const replayedAll = await h.manager.requestReplay();
+  assert.equal(replayedAll.replayEpoch, 2, 'global requestReplay bumps the global epoch');
+  assert.equal(replayedAll.workers[0].screenEpoch, 2);
   assert.equal(h.spawns.length, 3, 'replay does not restart the browser');
   await h.manager.flushSave();
 
@@ -332,7 +361,8 @@ async function main() {
   // ---- Video change restarts all screens from 0 and bumps replay epoch -----
   const changed = await h.manager.updateConfig({ video: 'https://youtu.be/dQw4w9WgXcQ' });
   assert.equal(changed.video.key, 'youtube:dQw4w9WgXcQ');
-  assert.equal(changed.replayEpoch, 4, 'video change bumps replay epoch');
+  assert.equal(changed.replayEpoch, 3, 'video change bumps replay epoch');
+  assert.deepEqual(changed.workers.map((w) => w.screenEpoch), [0, 0, 0], 'video change resets screen epochs');
   const videoSpawns = h.spawns.slice(5, 8);
   assert.equal(videoSpawns.length, 3, 'all three screens restarted for a new video');
   for (const s of videoSpawns) {
@@ -364,7 +394,7 @@ async function main() {
     assert.equal(Number(s.url.searchParams.get('resumeAt')), 20 + s.screen);
     assert.equal(s.url.searchParams.get('screen'), String(s.screen));
   }
-  assert.equal(tuned.replayEpoch, 4, 'same-video tuning does not bump replay epoch');
+  assert.equal(tuned.replayEpoch, 3, 'same-video tuning does not bump replay epoch');
 
   // ---- Adding/removing a screen leaves the other screens running -----------
   const shrunk = await h.manager.updateConfig({ screens: 2 });
@@ -550,6 +580,28 @@ async function main() {
   });
   assert.equal(stallCalls.length, 1, 'cycling phase is not treated as a stall');
   await hStall.manager.stop();
+
+  // ---- Exit 21 (stale profile lock) clears the lock and retries quickly -----
+  const hLock = makeHarness({
+    file: path.join(tmp, 'lock.json'),
+    profileRoot: path.join(tmp, 'lock-profiles'),
+    options: { lockRetryMs: 10, respawnDelayMs: 5000 },
+  });
+  await hLock.manager.init();
+  await hLock.manager.updateConfig({ enabled: true, video: 'jNQXAC9IVRw', screens: 1 });
+  const lockDir = path.join(tmp, 'lock-profiles', 'screen-1');
+  await fs.writeFile(path.join(lockDir, 'SingletonLock'), 'other-host-999');
+  hLock.spawns[0].child.crash(21);
+  await waitFor(() => hLock.spawns.length === 2, 'fast respawn after exit 21');
+  assert.equal(hLock.spawns[1].screen, 1);
+  await assert.rejects(
+    () => fs.access(path.join(lockDir, 'SingletonLock')),
+    'exit 21 clears the stale singleton lock before retrying',
+  );
+  const lockSnap = await hLock.manager.snapshot();
+  assert.equal(lockSnap.workers[0].running, true);
+  assert.equal(lockSnap.workers[0].state, 'starting');
+  await hLock.manager.stop();
 
   // ---- Disabled server ------------------------------------------------------
   const hOff = makeHarness({

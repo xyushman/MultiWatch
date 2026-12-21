@@ -87,6 +87,10 @@ const detail = computed(() => {
     return `Background ${label} plays server-side with no tab open. Tabs opened now resume at the reported positions.`;
   }
   if (snapshotError.value) return snapshotError.value;
+  if (overall.value === 'error') {
+    const reason = workers.value.find((w) => w.error)?.error || workers.value[0]?.error;
+    return `Background ${label} workers failed to start${reason ? `: ${reason}` : ''}. Open the browser console on the server container for details.`;
+  }
   return `Background ${label} workers are starting.`;
 });
 

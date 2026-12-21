@@ -327,6 +327,7 @@ export function createBackgroundManager(options = {}) {
     || path.join(env.MW_PROFILE_DIR || path.join(os.tmpdir(), 'multiwatch-kiosk'), 'background');
   const disabledByEnv = env.MULTIWATCH_BACKGROUND === '0' || env.MW_KIOSK === '0';
   const respawnBaseMs = options.respawnDelayMs ?? Math.max(250, finiteNumber(env.MULTIWATCH_BACKGROUND_RESPAWN_MS, 2000));
+  const lockRetryMs = options.lockRetryMs ?? 250;
   const killGraceMs = options.killGraceMs ?? 3000;
   const bridgePortFor = options.bridgePortFor
     || ((index) => 8900 + index);
@@ -342,6 +343,10 @@ export function createBackgroundManager(options = {}) {
   let port = finiteNumber(options.port, finiteNumber(env.PORT, 8787)) || 8787;
   let config = defaultConfig();
   let replayEpoch = 0;
+  // Per-screen replay counters. A completed proxy cycle on one screen must only
+  // remount that screen's mirrored panel; the global replayEpoch is reserved
+  // for video/config changes that restart every worker.
+  const screenEpochs = new Map();
   let resume = {};
   let browser = { available: false, path: null, name: null, error: null };
   let lastError = null;
@@ -354,6 +359,30 @@ export function createBackgroundManager(options = {}) {
   let saveChain = Promise.resolve();
   let reconcileChain = Promise.resolve();
   const workers = new Map(); // index -> worker record
+
+  function screenEpochFor(index) {
+    return screenEpochs.get(index) || 0;
+  }
+
+  function bumpScreenEpoch(index) {
+    screenEpochs.set(index, screenEpochFor(index) + 1);
+    updatedAt = new Date().toISOString();
+  }
+
+  // Chromium writes SingletonLock/Socket/Cookie into its user-data dir. When
+  // the container is recreated on a new host (panel hosts often change the
+  // hostname) the lock points at a hostname/PID that no longer exists, so
+  // Chromium refuses to start with exit code 21 (PROFILE_IN_USE) forever.
+  // The manager owns these profiles and kills the previous child before a
+  // respawn, so stale locks are always safe to remove.
+  const PROFILE_LOCK_FILES = ['SingletonLock', 'SingletonSocket', 'SingletonCookie'];
+  async function clearProfileLocks(profileDir) {
+    for (const name of PROFILE_LOCK_FILES) {
+      try {
+        await fs.rm(path.join(profileDir, name), { force: true });
+      } catch { /* best effort: Chromium will rewrite it */ }
+    }
+  }
 
   function log(...args) {
     if (options.quiet) return;
@@ -585,6 +614,15 @@ export function createBackgroundManager(options = {}) {
     worker.lastError = `browser exited (${code ?? signal ?? 'unknown'})`;
     workers.set(index, worker);
     log(`screen ${index + 1} browser exited (${code ?? signal ?? 'unknown'}); restarting`);
+    if (code === 21) {
+      // PROFILE_IN_USE: the profile still carries a lock from a previous
+      // container/hostname. Clear it and retry quickly instead of backing off.
+      worker.lastError = 'browser profile was locked by a previous run (exit 21); clearing lock and retrying';
+      clearProfileLocks(path.join(profileRoot, `screen-${index + 1}`))
+        .catch(() => {})
+        .finally(() => scheduleRespawn(index, worker, { delayMs: lockRetryMs }));
+      return;
+    }
     scheduleRespawn(index, worker);
   }
 
@@ -617,6 +655,7 @@ export function createBackgroundManager(options = {}) {
     const profileDir = path.join(profileRoot, `screen-${index + 1}`);
     try {
       await fs.mkdir(profileDir, { recursive: true });
+      await clearProfileLocks(profileDir);
     } catch (err) {
       workers.set(index, {
         index,
@@ -784,6 +823,7 @@ export function createBackgroundManager(options = {}) {
             state: 'starting',
             position: null,
             running: false,
+            screenEpoch: screenEpochFor(i),
           });
         }
         continue;
@@ -799,6 +839,7 @@ export function createBackgroundManager(options = {}) {
         startedAt: worker.startedAt,
         restarts: worker.restarts || 0,
         stallCount: worker.stallCount || 0,
+        screenEpoch: screenEpochFor(i),
         reportAgeMs: worker.lastReportAt ? Math.max(0, now - worker.lastReportAt) : null,
         position,
         playback: playback ? {
@@ -927,7 +968,10 @@ export function createBackgroundManager(options = {}) {
     // also changes the replay epoch so open tabs remount into the mirrored
     // view (or back to normal local playback) at once.
     if (videoChanged || next.enabled !== enabledBefore) {
-      if (videoChanged) resume = {};
+      if (videoChanged) {
+        resume = {};
+        screenEpochs.clear();
+      }
       replayEpoch += 1;
     }
     config = next;
@@ -1031,11 +1075,10 @@ export function createBackgroundManager(options = {}) {
     // live position while the worker keeps running. Retry failures (which do
     // not increment cycles) keep the epoch steady so client mirrors are not
     // remounted just because a proxy attempt failed.
+    // A completed proxy cycle only remounts that screen's mirrored panel; the
+    // global epoch stays put so other screens keep playing without a reload.
     const cycleCompleted = Boolean(previous && pb.cycles > (previous.cycles || 0));
-    if (cycleCompleted) {
-      replayEpoch += 1;
-      updatedAt = new Date().toISOString();
-    }
+    if (cycleCompleted) bumpScreenEpoch(index);
     worker.playback = pb;
     worker.lastReportAt = now;
     worker.lastError = null;
@@ -1052,6 +1095,7 @@ export function createBackgroundManager(options = {}) {
     return {
       ok: true,
       replayEpoch,
+      screenEpoch: screenEpochFor(index),
       serverTime: now,
       screens: config.screens,
       videoKey: config.video.key,
@@ -1065,9 +1109,11 @@ export function createBackgroundManager(options = {}) {
       if (!Number.isInteger(n) || n < 1 || n > config.screens) {
         throw httpError(400, `screen must be an integer 1..${config.screens}`);
       }
+      bumpScreenEpoch(n - 1);
+    } else {
+      replayEpoch += 1;
+      updatedAt = new Date().toISOString();
     }
-    replayEpoch += 1;
-    updatedAt = new Date().toISOString();
     saveSoon();
     return snapshot();
   }

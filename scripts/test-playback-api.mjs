@@ -248,7 +248,7 @@ try {
   assert.equal(res.json.replayEpoch, 2);
   res = await jsonPost('/api/playback/replay', { screen: 1 });
   assert.equal(res.status, 200, res.text);
-  assert.equal(res.json.replayEpoch, 3);
+  assert.equal(res.json.replayEpoch, 2, 'per-screen replay leaves the global epoch alone');
   res = await jsonPost('/api/playback/replay', { screen: 99 });
   assert.equal(res.status, 400, res.text);
   res = await request({ path: '/api/playback/replay' });
@@ -275,7 +275,7 @@ try {
   assert.equal(res.json.enabled, false);
   assert.equal(res.json.video.key, 'youtube:jNQXAC9IVRw');
   assert.equal(res.json.screens, 2);
-  assert.equal(res.json.replayEpoch, 4);
+  assert.equal(res.json.replayEpoch, 3);
 
   let saved = null;
   for (let i = 0; i < 30 && !saved; i++) {

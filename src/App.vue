@@ -86,6 +86,52 @@ const wallReady = ref(false);
 let appBooted = false;
 let syncingBackground = false;
 
+// While loop mode is on, the server workers must follow the wall: replacing
+// or removing the video, switching mirror mode, and changing the screen count
+// reach /api/playback/config right away instead of waiting for the video to
+// end or a page reload. A wall that is no longer a valid single-video loop
+// stops the background workers.
+let bgConfigTimer = null;
+watch(
+  () => [
+    store.videos.map((v) => `${v.type}:${v.sourceId}`).join(','),
+    store.screenCount,
+    store.mirrorMode,
+  ].join('|'),
+  () => {
+    if (!appBooted || isScreenWindow.value || !loopModeEnabled.value) return;
+    if (useBackgroundSync().workerParams.worker) return;
+    if (bgConfigTimer) clearTimeout(bgConfigTimer);
+    bgConfigTimer = setTimeout(async () => {
+      bgConfigTimer = null;
+      if (syncingBackground) return;
+      const list = store.videos || [];
+      const count = Math.max(1, Math.round(Number(store.screenCount) || 1));
+      const single = list.length === 1 && list[0].type === 'youtube';
+      const mirrored = store.mirrorMode
+        && list.length > 0
+        && list.length === count
+        && list.every((v) => v.type === 'youtube' && v.sourceId === list[0].sourceId);
+      syncingBackground = true;
+      try {
+        if (!single && !mirrored) {
+          await disableBackgroundPlayback();
+          return;
+        }
+        const loop = useLoopMode();
+        await syncBackgroundForStore(store, {
+          enabled: true,
+          proxyCount: loop.proxyCount.value,
+          retrySeconds: loop.retrySeconds.value,
+        }, { adopt: false });
+      } catch { /* transient network error; next poll/sync retries */ }
+      finally {
+        syncingBackground = false;
+      }
+    }, 500);
+  },
+);
+
 // When the operator starts loop mode on the wall, hand playback to the
 // server's background workers (video + screens + proxy settings). When loop
 // mode is switched off, stop the workers so they do not keep playing behind

@@ -223,10 +223,14 @@ export function backgroundStartAt(panelIndex, videoOrKey, { workerFirst = false 
   return Math.max(1, Math.floor(position));
 }
 
-/** Replay epoch for a mirrored panel; bumps after every worker proxy cycle. */
+/** Replay epoch for a mirrored panel; bumps after that worker's proxy cycle. */
 export function backgroundEpochFor(panelIndex, videoOrKey) {
   if (isWorker) return 0;
-  return isManagedBackgroundView(panelIndex, videoOrKey) ? serverEpoch.value : 0;
+  if (!isManagedBackgroundView(panelIndex, videoOrKey)) return 0;
+  const card = screenCardAt(mappedScreenIndex(panelIndex));
+  // The global epoch covers video/config changes; screenEpoch covers this
+  // worker's own replay so one screen rotating never remounts the others.
+  return `${serverEpoch.value}.${Number(card?.screenEpoch) || 0}`;
 }
 
 /**
