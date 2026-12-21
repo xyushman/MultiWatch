@@ -463,8 +463,9 @@ forces kiosk mode and fails fast if neither `MW_VIDEO` nor `MW_WATCH_URL` is set
   container without a system bus.
 
 - **Fly.io** — `fly.toml` deploys one always-on 2 GB Machine with a `/data`
-  volume and a health check. Works, but is not free: ≈ $13.6/month after the
-  $5 Free-plan allowance. See [deploy/fly.md](deploy/fly.md).
+  volume and a health check. Requires a card: the no-card trial stops Machines
+  after 5 minutes, and the real cost is ≈ $13.6/month minus the $5 Free-plan
+  allowance. See [deploy/fly.md](deploy/fly.md).
 - **Lightning AI** — free CPU Studio, 16 GB RAM, no card, but it restarts every
   4 hours. `deploy/lightning/start-wall.sh` rebuilds or reloads the saved image
   and `deploy/lightning/on_start.sh` relaunches the wall on every Studio start.

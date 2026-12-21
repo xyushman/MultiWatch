@@ -21,9 +21,10 @@ the container's browser (inbound data is free), and only requests, health
 checks and proxy handshakes go out — a few GB at most.
 
 The Free plan gives **$1 of credit with no card**, or **$5/month once a card is
-added**. So:
+added**. The no-card trial does not work for this app: Fly stops trial Machines
+after 5 minutes (`Trial machine stopping. To run for longer than 5m0s, add a
+credit card`). With a card:
 
-- No card: about **3 days** of a 2 GB Machine, then it stops.
 - Card, free plan: **~$8.6/month out of pocket**.
 - The Developer plan ($0 monthly fee, pay for usage) is the same price; the
   Free plan is not a free host for this workload.
@@ -85,7 +86,67 @@ Do **not** run two Machines against two volumes unless you intentionally want
 two independent walls; the local proxy pool is not shared between Machines.
 
 First deploy builds the image (apt Chromium + `npm ci` + Vite build) in Fly's
-builder — a few minutes. Later deploys reuse layers.
+builder — a few minutes. Later deploys reuse layers. The startup log must show
+`Multiwatch on ...:8787` and `/app/deploy/docker-entrypoint.sh`; if it shows
+`nginx` or `/usr/sbin/nginx`, the deploy built the old Fly-launch branch, not
+this app.
+
+### "instance refused connection ... listening on 0.0.0.0:8080" / logs show nginx
+
+The Machine is running the **old Fly-launch nginx image**, not the current
+`Dockerfile`. Fly's GitHub Launch flow creates a `flyio-new-files` branch and
+may keep deploying that branch even after the PR is merged; it still had the
+nginx Dockerfile and `internal_port = 8080` while `fly.toml` on `main` points at
+`8787` and the Node + Chromium image.
+
+This repo now keeps `flyio-new-files` identical to `main` (both at `c112469` or
+newer). To recover:
+
+```bash
+git fetch origin
+git log --oneline -1 origin/main
+git log --oneline -1 origin/flyio-new-files   # both should be the same commit
+```
+
+Then redeploy from the current tree so a fresh image is built:
+
+```bash
+fly deploy -a multiwatch --config fly.toml
+```
+
+If the Fly dashboard's GitHub integration still builds an old commit, check the
+app's Settings → GitHub connection: it must track `main` (or the updated
+`flyio-new-files`), not an old PR/commit. Verify after deploy:
+
+```bash
+fly releases -a multiwatch          # newest release should be the new image
+fly logs -a multiwatch              # expect "[multiwatch] mode: ..." followed by
+                                    # "Multiwatch on http://localhost:8787"
+curl -s https://multiwatch.fly.dev/api/health
+```
+
+Expected health JSON is `{"ok":true,"backend":"file"}`. The `nginx` image also
+lacks the proxy pool, loop mode, `/api/health`, and the `/data` volume logic.
+
+### "Trial machine stopping. To run for longer than 5m0s, add a credit card"
+
+Account-level Fly trial limit, not an app bug. Add a card to the Fly account;
+the trial stops Machines after 5 minutes regardless of configuration. Remember
+that Fly still costs ≈ $8.6/month on the Free plan with a card; use
+[oracle-free.md](oracle-free.md) for a genuinely free permanent host.
+
+### Two Machines are still starting
+
+`fly deploy` defaults to high availability (two Machines) if more than one
+exists. For this single-video loop app, keep one:
+
+```bash
+fly machine list -a multiwatch
+fly scale count 1 -a multiwatch --region iad
+```
+
+Then confirm `fly machine list` shows one Machine and `fly volumes list` shows
+one `mwdata` volume in `iad`.
 
 ## Verify
 
