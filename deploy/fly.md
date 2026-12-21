@@ -42,8 +42,18 @@ fly auth login
 fly apps create multiwatch               # skip if the app already exists
 fly volumes create mwdata -a multiwatch --region iad --size 1 --yes
 fly secrets set MW_VIDEO='https://www.youtube.com/watch?v=<id>' -a multiwatch
+fly secrets set MULTIWATCH_ADMIN_TOKEN="$(openssl rand -hex 24)" -a multiwatch
 fly deploy -a multiwatch
 ```
+
+`MULTIWATCH_ADMIN_TOKEN` unlocks **Settings → Proxy pool** from your browser on
+`https://<app>.fly.dev`: open the panel, enter the token once, and the server
+sets an HttpOnly SameSite=Strict session cookie (Secure over HTTPS, 12 h).
+Without the secret the panel says the pool is locked to the server and
+`/api/proxies*` answers 403 `local_only` to non-loopback clients; the Machine's
+kiosk Chromium is loopback and works either way. To change the token, set the
+secret again (`fly secrets set ...`); existing sessions are invalidated on
+restart. Remote API clients can use `Authorization: Bearer <token>`.
 
 `fly.toml` in the repo root sets the 2 GB machine, the `/data` mount, the
 health check on `/api/health`, and `min_machines_running = 1` so the Machine
@@ -201,8 +211,11 @@ curl -s https://multiwatch.fly.dev/api/health; echo
 The wall is at `https://<app>.fly.dev/`. The loop status pill (bottom-left)
 should show `Loop waiting for end 15 proxies · 0 cycles`.
 
-`/api/proxies*` is loopback-only by design, so `https://<app>.fly.dev/api/proxies`
-returns **403** — that is correct, not a bug. Use the machine console to call it:
+`/api/proxies*` accepts loopback (the Machine itself) or an admin session/token.
+From your browser at `https://<app>.fly.dev`, open **Settings → Proxy pool** and
+sign in with `MULTIWATCH_ADMIN_TOKEN`; without the secret an external
+`/api/proxies` request returns **403 `local_only`** (expected). From the
+Machine console (loopback, no token needed):
 
 ```bash
 fly ssh console -C 'curl -s http://127.0.0.1:8787/api/proxies'

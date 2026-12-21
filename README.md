@@ -76,10 +76,12 @@ Watch several YouTube, Twitch, and Kick streams side by side in one grid.
   apply an HTTP proxy to a cross-origin YouTube/Twitch iframe. To route the
   whole browser, use the launcher or the local proxy pool bridge below —
   never a static browser-only deployment.
-- **The proxy pool needs the local Node server.** It is mounted on `/api/proxies`
-  from `server/index.js` only, is reachable from localhost only, and does not
-  exist on Vercel/serverless. It stores proxy credentials in `data/proxy-pool.json`
-  on your machine; keep that file private.
+- **The proxy pool needs the bundled Node server.** It is mounted on `/api/proxies`
+  from `server/index.js` only, so it does not exist on Vercel/serverless. Local
+  browsers reach it over loopback; on a remote deployment (Fly, VPS, Docker)
+  set `MULTIWATCH_ADMIN_TOKEN` and sign in from **Settings → Proxy pool**.
+  Without a token it stays localhost-only. It stores proxy credentials in
+  `data/proxy-pool.json`; keep that file and the token private.
 - **Background playback is not guaranteed.** Browsers may pause or throttle a
   hidden tab, and Windows can still sleep or suspend the browser. Wake Lock
   only keeps the *display* awake. See "Running a wall unattended" below for the
@@ -212,8 +214,23 @@ localhost HTTP proxy bridge: Chrome cannot put credentials in `--proxy-server`
 and cannot chain hops, so the bridge takes each browser connection and dials
 the active pool route itself.
 
-Manage it from **Settings → Proxy pool** while `npm run serve` (or `npm run wall`)
-is running:
+Manage it from **Settings → Proxy pool** while the bundled server is running
+locally (`npm run serve` / `npm run wall`) or deployed (Docker / Fly / VPS):
+
+- **Same machine / container browser:** loopback requests are accepted without
+  a token, exactly as before.
+- **Remote deployment / browser:** set `MULTIWATCH_ADMIN_TOKEN` (16+ characters,
+  e.g. `openssl rand -hex 24`) in the server environment and restart. Open
+  **Settings → Proxy pool**, enter the token once, and the server exchanges it
+  for an HttpOnly, SameSite=Strict session cookie (Secure over HTTPS, 12-hour
+  expiry). Sign out from the panel footer. The token is never stored in the
+  page. Remote API clients can instead send
+  `Authorization: Bearer <MULTIWATCH_ADMIN_TOKEN>`.
+- **Without a token:** a remote browser gets a clear "locked" panel; the server
+  itself (and its kiosk Chromium) still uses the pool. Failed sign-ins are rate
+  limited (8 per client IP, 80 global, per 5 minutes).
+
+Features:
 
 - **Add your own** — one per line, any mix of
   `http://user:pass@host:port`, `https://host:port`, `socks5://user:pass@host:port`,
@@ -244,10 +261,14 @@ daemon with `SocksPort 9050`. WARP is not bundled either: install Cloudflare WAR
 with `warp-cli mode proxy` (default `:40000`), or use the portable
 `scripts/wireproxy.exe` + `wgcf-profile.conf` fallback from the launcher.
 
-**Local API** (`http://127.0.0.1:8787`, loopback + loopback `Host` only):
+**Proxy pool API** (`/api/proxies*`; loopback, an admin session cookie, or
+`Authorization: Bearer <MULTIWATCH_ADMIN_TOKEN>`):
 
 | Method | Path | Purpose |
 | --- | --- | --- |
+| GET | `/api/auth/status` | `{ configured, authenticated, local, access }` |
+| POST | `/api/auth/login` | `{ "token": "<admin token>" }` → sets the admin session cookie |
+| POST | `/api/auth/logout` | Revoke the current admin session |
 | GET | `/api/proxies` | Snapshot: entries, active route, bridge, WARP, Tor, harvest |
 | POST | `/api/proxies/add` | `{ "text": "socks5://user:pass@host:port\n..." }` |
 | POST | `/api/proxies/:id/test` | Re-verify one entry |
@@ -267,7 +288,8 @@ with `warp-cli mode proxy` (default `:40000`), or use the portable
 Settings and the pool persist in `data/proxy-pool.json` (gitignored). The bridge
 runs inside the Node server; stop the server with `Ctrl+C` to stop it.
 `npm run test:proxy` runs the self-contained wire/pool/bridge test against local
-mock proxies (no internet needed).
+mock proxies (no internet needed); `npm run test:screen` and
+`npm run test:auth` cover the per-screen API and admin authentication.
 
 Public free proxies are slow, short-lived, and often dead; the verifier removes
 dead ones rather than routing through them. The harvest and the regular
@@ -417,10 +439,25 @@ docker run -d --name multiwatch --restart unless-stopped \
   -e MW_KIOSK=0 multiwatch-loop
 ```
 
-To use **Settings → Proxy pool** from a host browser against a container, keep
-the port bound to loopback and add `-e MULTIWATCH_TRUST_PRIVATE_PEERS=1`
-(Compose: set it in `deploy/.env`). Without it the pool panel answers 403 to
-host browsers while the container's own Chromium keeps working.
+Set a remote admin token so **Settings → Proxy pool** works from your own
+browser against a container (and on Fly/VPS deployments):
+
+```bash
+docker run -d --name multiwatch --restart unless-stopped \
+  -p 8787:8787 -v multiwatch-data:/data \
+  -e MW_VIDEO='https://youtu.be/<id>' \
+  -e MULTIWATCH_ADMIN_TOKEN="$(openssl rand -hex 24)" multiwatch-loop
+```
+
+Compose: put `MULTIWATCH_ADMIN_TOKEN=...` in `deploy/.env`. Open the site, go to
+**Settings → Proxy pool**, enter the token, and manage the pool remotely. The
+session cookie is HttpOnly + SameSite=Strict + Secure over HTTPS. The server's
+own kiosk Chromium stays loopback and needs no token. The container's own
+browser keeps working even without a token; only remote admin stays locked.
+For host-only Docker without a token, the legacy
+`MULTIWATCH_TRUST_PRIVATE_PEERS=1` opt-in still works with a loopback-bound port
+(`-p 127.0.0.1:8787:8787`) or `--network host`; it is not needed when a token
+is set.
 
 `MW_VIDEO` accepts a YouTube URL, `youtu.be` link, or bare ID; with `MW_KIOSK=auto`
 (the default) a non-empty `MW_VIDEO` starts the kiosk Chromium loop, and an empty
@@ -435,23 +472,33 @@ forces kiosk mode and fails fast if neither `MW_VIDEO` nor `MW_WATCH_URL` is set
 
 **Production notes**
 
-- `/api/proxies*` is loopback-only: the peer address, `Host`, `Origin`,
-  `Sec-Fetch-Site` and forwarded headers are all checked, and non-JSON bodies
-  are refused. The container's own Chromium is loopback inside the container
-  and works unconditionally. This means **Settings → Proxy pool is not usable
-  from a host browser by default**, because Docker NAT makes the peer look like
-  the bridge gateway, not 127.0.0.1. Two safe ways to manage the pool in
-  Docker:
-  1. **Opt-in trusted gateway** (recommended, Compose default port is bound to
-     `127.0.0.1` only): run with `-p 127.0.0.1:8787:8787` and
-     `-e MULTIWATCH_TRUST_PRIVATE_PEERS=1` (or set it in `deploy/.env`).
-     Loopback `Host`/`Origin` checks still apply, so only do this when the
-     published port is loopback-bound. Never combine it with `-p 8787:8787`
-     on a public host.
-  2. On Linux, run with `--network host` so `127.0.0.1:8787` is host loopback;
-     no opt-in flag is needed.
-  Everywhere else, publishing `-p 8787:8787` exposes the wall and `/api/state`
-  only; `/api/proxies*` answers 403.
+- Proxy pool access is layered:
+  - **Loopback** (`127.0.0.1`, `::1`, localhost `Host`) is allowed without a
+    token; forwarded headers and non-loopback `Origin` / `Sec-Fetch-Site` are
+    rejected, so a reverse proxy cannot accidentally expose it as loopback.
+  - **Remote admin** uses `MULTIWATCH_ADMIN_TOKEN`: sign in from the UI
+    (HttpOnly, SameSite=Strict, Secure-over-HTTPS session cookie, 12 h) or send
+    `Authorization: Bearer <token>`. Cookie requests from another `Origin` or
+    `Sec-Fetch-Site: cross-site` are refused (CSRF), and all proxy mutations
+    require `application/json` bodies (64 KB cap). Failed sign-ins are rate
+    limited.
+  - **Without a token** a remote browser sees "Proxy pool is locked on this
+    server" and `/api/proxies*` returns 403 `local_only`; the container's own
+    Chromium is loopback and works unconditionally.
+  - `MULTIWATCH_TRUST_PRIVATE_PEERS=1` remains an optional host-only Docker
+    escape hatch (private bridge-gateway peer + loopback `Host`/`Origin`, no
+    forwarded headers). Prefer the admin token. Never publish the port publicly
+    with that flag, and never expose Redis/storage credentials in it.
+- **Fly.io:** set `fly secrets set MULTIWATCH_ADMIN_TOKEN="$(openssl rand -hex 24)" -a multiwatch`
+  (and `MW_VIDEO`). Sign in via **Settings → Proxy pool** on
+  `https://<app>.fly.dev`; the external `/api/proxies` still returns 401/403
+  without a valid session/token. `HOST=0.0.0.0` is expected behind Fly; TLS is
+  terminated at the edge and the app trusts `X-Forwarded-Proto` only to decide
+  the cookie `Secure` flag and same-origin checks.
+- **VPS + reverse proxy:** terminate TLS (Caddy/Nginx) and proxy to
+  `127.0.0.1:8787`; set `MULTIWATCH_ADMIN_TOKEN` if you want remote admin, or use
+  an SSH tunnel for local-only management. `/api/state` and the wall are public;
+  the proxy pool is not.
 - `GET /api/health` returns `{"ok":true,"backend":"file"}` (or `"upstash"`) and
   is used by both Docker and Fly checks. JSON API bodies are capped at 64 KB and
   must be `application/json`; unknown `/api/*` paths return JSON 404s.
@@ -496,10 +543,11 @@ shut down cleanly (in-flight requests drain, bridges close, pool flushes),
 unknown `/api/*` paths return JSON 404s, request bodies are size-limited, and
 static files are served only from `dist` with security headers
 (`X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`). The proxy pool
-API is localhost-only, including the browser `Origin` / `Sec-Fetch-Site` and
-`X-Forwarded-*` checks; JSON-only POST/PUT blocks cross-origin form posts. Use
-`HOST=127.0.0.1` on a VPS where a reverse proxy fronts the wall (the proxy
-cannot reach `/api/proxies`).
+API accepts loopback requests or a remote admin authenticated with
+`MULTIWATCH_ADMIN_TOKEN` (HttpOnly SameSite=Strict session cookie or Bearer
+token), with same-origin checks, JSON-only POST/PUT bodies (blocks cross-origin
+forms), and login rate limiting. Without a token it stays local-only. See
+[deploy/fly.md](deploy/fly.md) for setting the token on Fly.
 
 With `npm run dev` in another terminal, Vite proxies `/api` to port 8787, so the
 app syncs while you develop. `vite preview` uses the same proxy rule by default.
@@ -565,14 +613,16 @@ npm run test:screen  # per-screen proxy API test over a temporary local server
 - `src/components/ScreenProxyStatus.vue` - per-screen proxy pill (screen windows only)
 - `src/components/ProxyPoolModal.vue` - proxy pool settings (pool, WARP, Tor, harvest)
 - `server/store.js` - state storage (Upstash REST or a JSON file)
-- `server/index.js` - static server + `/api/state` + local `/api/proxies` + bridge
+- `server/index.js` - static server + `/api/state` + admin-gated `/api/proxies` + bridge
+- `server/auth.js` - admin token, HttpOnly session cookies, CSRF origin checks, login rate limit
 - `server/proxy-wire.js` - HTTP CONNECT / SOCKS5 / SOCKS4 / TLS chain + exit probe
 - `server/proxy-pool.js` - pool state, verification, harvest, cycle, Tor race, bridge
-- `server/proxy-api.js` - local-only `/api/proxies` routes
+- `server/proxy-api.js` - `/api/proxies` handlers (guard enforced in `server/index.js`)
 - `api/state.js` - the same endpoint as a Vercel serverless function
 - `scripts/start-multiwatch.ps1` - launcher: no throttling, no sleep, proxy, `-ProxyPool`, `-ScreenWindows`
 - `scripts/test-proxy-pool.mjs` - self-contained pool test with local mock proxies
 - `scripts/test-screen-api.mjs` - per-screen proxy API + guard test (temporary local server)
+- `scripts/test-auth-api.mjs` - remote admin auth, CSRF, cookie and rate-limit test
 - `deploy/loop-url.mjs` - builds the loop-mode launch URL from a YouTube URL/ID
 - `deploy/run-kiosk.sh` - headless/Xvfb Chromium launcher through the bridge
 - `deploy/vps-loop.sh` - VPS installer: Node/Chromium, build, env, systemd units

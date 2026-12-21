@@ -7,23 +7,73 @@
     @close="$emit('close')"
   >
     <div v-if="!snap && (status === 'loading' || status === 'idle')" class="pool-empty">
-      <span class="spinner" aria-hidden="true" /> Checking the local proxy pool…
+      <span class="spinner" aria-hidden="true" /> Checking the proxy pool…
+    </div>
+
+    <div v-else-if="!snap && status === 'auth'" class="pool-empty pool-auth">
+      <h3 class="pool-empty__title">Admin sign-in required</h3>
+      <p class="pool-empty__text">
+        This server exposes its proxy pool to the administrator only. Enter the
+        <code>MULTIWATCH_ADMIN_TOKEN</code> configured on the deployment to
+        manage proxies from this browser.
+      </p>
+      <form class="pool-auth__form" autocomplete="off" @submit.prevent="onSignIn">
+        <label class="pool-auth__label" for="pool-admin-token">Admin token</label>
+        <input
+          id="pool-admin-token"
+          v-model="tokenInput"
+          class="pool-auth__input"
+          type="password"
+          name="admin-token"
+          autocomplete="current-password"
+          placeholder="MULTIWATCH_ADMIN_TOKEN"
+          :disabled="signingIn"
+        />
+        <button class="btn btn--primary" type="submit" :disabled="signingIn || !tokenInput.trim()">
+          <span v-if="signingIn" class="spinner" aria-hidden="true" />
+          {{ signingIn ? 'Signing in…' : 'Sign in' }}
+        </button>
+      </form>
+      <p v-if="signInError || error" class="pool-empty__error">{{ signInError || error }}</p>
+      <p class="pool-empty__hint">
+        The token is verified by the server and exchanged for an HttpOnly,
+        SameSite=Strict session cookie. It is never stored in this page.
+      </p>
+    </div>
+
+    <div v-else-if="!snap && status === 'locked'" class="pool-empty">
+      <h3 class="pool-empty__title">Proxy pool is locked on this server</h3>
+      <p class="pool-empty__text">
+        This deployment does not have a remote admin token configured, so the
+        proxy pool only accepts requests from the server itself (localhost).
+        Set <code>MULTIWATCH_ADMIN_TOKEN</code> (16+ characters) in the server
+        environment and restart it to manage the pool from this browser. The
+        server's own kiosk Chromium keeps using the pool.
+      </p>
+      <p v-if="error" class="pool-empty__error">{{ error }}</p>
+      <button class="btn btn--primary" type="button" @click="refresh()">Retry</button>
+    </div>
+
+    <div v-else-if="!snap && status === 'unavailable'" class="pool-empty">
+      <h3 class="pool-empty__title">Proxy pool is not available here</h3>
+      <p class="pool-empty__text">
+        This deployment does not run the proxy bridge (serverless/static
+        hosting). Run the Docker image or the bundled server
+        (<code>npm run serve</code>) to route screens through proxies.
+      </p>
+      <p v-if="error" class="pool-empty__error">{{ error }}</p>
+      <button class="btn btn--primary" type="button" @click="refresh()">Retry</button>
     </div>
 
     <div v-else-if="!snap" class="pool-empty">
-      <h3 class="pool-empty__title">Proxy pool is local-only</h3>
-      <p class="pool-empty__text">
-        Start the bundled server with <code>npm run serve</code> (or launch with
-        <code>npm run wall</code>) to manage proxies. Serverless deployments do
-        not run a proxy bridge.
-      </p>
+      <h3 class="pool-empty__title">Could not load the proxy pool</h3>
       <p v-if="error" class="pool-empty__error">{{ error }}</p>
       <button class="btn btn--primary" type="button" @click="refresh()">Retry</button>
     </div>
 
     <template v-else>
       <div v-if="status === 'unavailable'" class="pool-banner">
-        Local server unreachable — showing the last known state. {{ error }}
+        Proxy server unreachable — showing the last known state. {{ error }}
       </div>
 
       <!-- ── Active egress ─────────────────────────────────────────────── -->
@@ -387,9 +437,20 @@
 
     <template #footer>
       <span class="pool-foot">
-        Local only · bridge
+        <template v-if="authState.authenticated && !authState.local">Admin session</template>
+        <template v-else-if="authState.local">Local access</template>
+        <template v-else>Proxy bridge</template>
+        ·
         <code v-if="snap && snap.bridge.running">{{ snap.bridge.url }}</code>
         <code v-else>offline</code>
+        <button
+          v-if="snap && authState.configured && authState.authenticated"
+          class="pool-foot__signout"
+          type="button"
+          @click="onSignOut"
+        >
+          Sign out
+        </button>
       </span>
       <button class="btn btn--primary" type="button" @click="$emit('close')">Done</button>
     </template>
@@ -413,7 +474,10 @@ const {
   status,
   error,
   busy,
+  auth: authState,
   refresh,
+  login,
+  logout,
   startPolling,
   stopPolling,
   addProxies,
@@ -430,6 +494,37 @@ const pasteText = ref('');
 const addHint = ref('');
 const addHintWarn = ref(false);
 const wasHarvesting = ref(false);
+const tokenInput = ref('');
+const signingIn = ref(false);
+const signInError = ref('');
+
+async function onSignIn() {
+  const token = tokenInput.value.trim();
+  if (!token) {
+    signInError.value = 'Enter the admin token.';
+    return;
+  }
+  signingIn.value = true;
+  signInError.value = '';
+  try {
+    await login(token);
+    tokenInput.value = '';
+    if (status.value === 'ready') toast.success('Signed in to the proxy pool.');
+  } catch (err) {
+    signInError.value = err?.message || 'Sign-in failed.';
+  } finally {
+    signingIn.value = false;
+  }
+}
+
+async function onSignOut() {
+  try {
+    await logout();
+    toast.info('Signed out of the proxy pool.');
+  } catch (err) {
+    toast.error(err?.message || String(err));
+  }
+}
 
 // ── Formatting helpers ──────────────────────────────────────────────────────
 
@@ -683,7 +778,50 @@ async function onToggle(key, value) {
 }
 .pool-empty__title { color: var(--text-primary); font-size: 0.95rem; font-weight: 650; }
 .pool-empty__text { max-width: 440px; line-height: 1.6; }
-.pool-empty__error { color: var(--danger); font-size: 0.78rem; }
+.pool-empty__error { color: var(--danger); font-size: 0.78rem; max-width: 440px; overflow-wrap: anywhere; }
+.pool-empty__hint { color: var(--text-muted); font-size: 0.72rem; max-width: 440px; line-height: 1.5; }
+.pool-auth__form {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  align-items: flex-end;
+  gap: 8px;
+  width: 100%;
+  max-width: 440px;
+}
+.pool-auth__label {
+  width: 100%;
+  text-align: left;
+  font-size: 0.72rem;
+  color: var(--text-muted);
+}
+.pool-auth__input {
+  flex: 1 1 220px;
+  min-width: 0;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm, 6px);
+  background: var(--surface-raised);
+  color: var(--text-primary);
+  font: inherit;
+  font-size: 0.82rem;
+}
+.pool-auth__input:focus {
+  outline: 2px solid var(--accent, #6ea8fe);
+  outline-offset: 1px;
+}
+.pool-foot__signout {
+  margin-left: 6px;
+  padding: 2px 7px;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-muted);
+  font: inherit;
+  font-size: 0.7rem;
+  cursor: pointer;
+}
+.pool-foot__signout:hover { color: var(--text-primary); border-color: var(--text-muted); }
 
 .pool-banner {
   padding: 9px 12px;

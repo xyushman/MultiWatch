@@ -55,7 +55,7 @@ const assignmentTitle = computed(() => {
   return `${entry.title || 'Proxy'}${entry.exitIp ? ` · ${entry.exitIp}` : ''}${place ? ` · ${place}` : ''}`;
 });
 const tooltip = computed(() => {
-  if (status.value === 'unavailable') return 'Local proxy server is not reachable; this screen plays without a pool proxy.';
+  if (status.value === 'unavailable') return error.value || 'Proxy pool is not available; this screen plays without a pool proxy.';
   if (error.value) return error.value;
   return `${statusLabel.value}. Click for screen proxy details.`;
 });

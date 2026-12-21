@@ -112,22 +112,32 @@ async function postScreen(action, body, timeoutMs = 15000) {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(body || {}),
+        cache: 'no-store',
+        credentials: 'same-origin',
         signal: controller.signal,
       });
     } catch (err) {
       if (err?.name === 'AbortError') {
         throw poolError(`Proxy API timed out (${Math.round(timeoutMs / 1000)}s).`, { timeout: true });
       }
-      throw poolError('Local proxy server is not reachable.', { unavailable: true });
+      throw poolError('Proxy server is not reachable.', { unavailable: true });
     }
     let data = null;
     try {
       data = await response.json();
     } catch { /* non-JSON */ }
     if (!response.ok) {
-      const message = data?.error || `Proxy API failed (HTTP ${response.status}).`;
+      const blocked = response.status === 401
+        || (response.status === 403 && ['local_only', 'admin_not_configured'].includes(data?.code));
+      let message = data?.error || `Proxy API failed (HTTP ${response.status}).`;
+      if (response.status === 401) {
+        message = 'Admin sign-in required — open Settings → Proxy pool and sign in to use a pool proxy.';
+      } else if (blocked) {
+        message = 'Proxy pool is locked to the server (set MULTIWATCH_ADMIN_TOKEN to manage it remotely).';
+      }
       const extra = {};
-      if (response.status === 404 || response.status === 501) extra.unavailable = true;
+      if (response.status === 404 || response.status === 501 || blocked) extra.unavailable = true;
+      if (blocked) extra.authRequired = true;
       throw poolError(message, extra);
     }
     return data;

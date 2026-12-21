@@ -284,13 +284,14 @@
         <div class="settings-row__text">
           <h3 class="settings-row__title">
             Proxy pool
-            <span class="badge">Local</span>
+            <span class="badge">Local + admin</span>
           </h3>
           <p class="settings-row__desc">
             Auto-harvested free HTTP / HTTPS / SOCKS5 exits, your own proxies,
             WARP chains and stream-isolated Tor circuits. Routes every screen
-            through the local bridge when Multiwatch is launched with the
-            bundled server.
+            through the server bridge (local, Docker or Fly). Local browsers
+            connect directly; remote admins sign in with the server's
+            <code>MULTIWATCH_ADMIN_TOKEN</code>.
           </p>
         </div>
         <button type="button" class="btn btn-primary" @click="$emit('openProxyPool')">
@@ -306,9 +307,19 @@
         · {{ poolSnap.entries.length }} pooled
         · bridge {{ poolSnap.bridge.running ? `on :${poolSnap.bridge.port}` : 'stopped' }}
       </p>
-      <p v-else-if="poolStatus === 'unavailable' || poolStatus === 'error'" class="settings-note">
-        Proxy pool is local-only — run <code>npm run serve</code> or launch with
-        <code>npm run wall</code> to manage proxies and start the bridge.
+      <p v-else-if="poolStatus === 'auth'" class="settings-note">
+        Proxy pool is admin-protected — open the proxy pool and sign in with the
+        server's <code>MULTIWATCH_ADMIN_TOKEN</code>.
+      </p>
+      <p v-else-if="poolStatus === 'locked'" class="settings-note">
+        Proxy pool is locked to the server itself — set
+        <code>MULTIWATCH_ADMIN_TOKEN</code> (16+ characters) on the deployment
+        to manage it from this browser.
+      </p>
+      <p v-else-if="poolStatus === 'unavailable' || poolStatus === 'error' || poolStatus === 'loading'" class="settings-note">
+        Proxy pool is not reachable on this deployment — run the bundled server
+        (<code>npm run serve</code> or the Docker image) to manage proxies and
+        start the bridge.
       </p>
 
       <div v-if="poolStatus === 'ready' && poolSnap" class="proxy-pool-chips">

@@ -151,16 +151,24 @@ async function callCycle() {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ count: proxyCount.value }),
+        cache: 'no-store',
+        credentials: 'same-origin',
         signal: controller.signal,
       });
     } catch {
-      throw new Error('Local proxy server is not reachable — start `npm run serve` or `npm run wall:loop`.');
+      throw new Error('Proxy server is not reachable — check the deployment or run `npm run serve`.');
     }
     let data = null;
     try {
       data = await response.json();
     } catch { /* non-JSON */ }
     if (!response.ok) {
+      if (response.status === 401) {
+        throw new Error('Admin sign-in required — open Settings → Proxy pool and sign in, then retry.');
+      }
+      if (response.status === 403 && data?.code === 'local_only') {
+        throw new Error('Proxy pool is locked to this server — set MULTIWATCH_ADMIN_TOKEN to manage it remotely.');
+      }
       throw new Error(data?.error || `Proxy switch failed (HTTP ${response.status}).`);
     }
     const result = screen ? data?.screenCycle : data?.cycle;

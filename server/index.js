@@ -9,12 +9,16 @@
 //
 // Vercel does not use this file; it uses api/state.js instead.
 //
-// The proxy pool API is localhost-only: it stores proxy credentials and
-// forwards traffic, so it must never be exposed on a public host. The guard
-// requires a loopback peer, a loopback Host header, a loopback browser Origin,
-// and rejects requests that came through an HTTP reverse proxy (forwarded
-// headers). POST/PUT bodies must be application/json so a cross-origin page
-// cannot fire a simple form/fetch request at the local bridge.
+// The proxy pool API stores proxy credentials and forwards traffic. Access is
+// allowed from:
+//   * loopback (same machine / container / local browser) as before, or
+//   * a remote admin who signs in with MULTIWATCH_ADMIN_TOKEN
+//     (POST /api/auth/login -> HttpOnly SameSite=Strict session cookie), or
+//     presents the token as `Authorization: Bearer <token>`.
+// When MULTIWATCH_ADMIN_TOKEN is not set the pool stays local-only. Loopback
+// requests are checked for a loopback Host and loopback browser Origin;
+// cookie sessions are checked for same-origin Origin / Sec-Fetch-Site. All
+// proxy mutations require JSON bodies so cross-origin forms cannot fire them.
 
 import { createServer } from 'node:http';
 import { promises as fs } from 'node:fs';
@@ -23,10 +27,13 @@ import { fileURLToPath } from 'node:url';
 import { readState, writeState, backend } from './store.js';
 import { handleProxyApi } from './proxy-api.js';
 import { startBridge, stopBridge, flushPool } from './proxy-pool.js';
+import { createAdminAuth, MIN_ADMIN_TOKEN_LENGTH } from './auth.js';
 
 const PORT = Number(process.env.PORT || 8787);
 const HOST = process.env.HOST || '0.0.0.0';
 const BODY_LIMIT_BYTES = 64 * 1024;
+// Remote admin token for /api/proxies. Leave unset for local-only mode.
+const ADMIN_TOKEN = String(process.env.MULTIWATCH_ADMIN_TOKEN || '').trim();
 // Opt-in for the Docker case where the browser runs on the host and reaches the
 // container through a loopback-only published port: the container then sees
 // the Docker bridge gateway (a private address), not 127.0.0.1. Loopback Host,
@@ -40,6 +47,11 @@ if (!Number.isInteger(PORT) || PORT < 1 || PORT > 65535) {
   console.error(`[multiwatch] invalid PORT: ${process.env.PORT}`);
   process.exit(1);
 }
+if (ADMIN_TOKEN && ADMIN_TOKEN.length < MIN_ADMIN_TOKEN_LENGTH) {
+  console.error(`[multiwatch] MULTIWATCH_ADMIN_TOKEN must be at least ${MIN_ADMIN_TOKEN_LENGTH} characters`);
+  process.exit(1);
+}
+const auth = createAdminAuth({ token: ADMIN_TOKEN });
 
 const MIME = {
   '.html': 'text/html; charset=utf-8',
@@ -275,6 +287,198 @@ function isJsonContentType(req) {
   return type === 'application/json' || (type.startsWith('application/') && type.endsWith('+json'));
 }
 
+function firstHeader(value) {
+  return String(value || '').split(',')[0].trim();
+}
+
+function isSecureRequest(req) {
+  if (req.socket?.encrypted) return true;
+  return firstHeader(req.headers['x-forwarded-proto']).toLowerCase() === 'https';
+}
+
+function bearerFrom(req) {
+  const match = /^Bearer\s+(.+)$/i.exec(String(req.headers.authorization || '').trim());
+  return match ? match[1].trim() : null;
+}
+
+// Compare a browser Origin against the Host the request was addressed to.
+// Behind Fly / a reverse proxy the app sees the public Host (and possibly
+// X-Forwarded-Host / X-Forwarded-Proto), not 127.0.0.1. A mismatched Origin
+// (or cross-site Sec-Fetch-Site) means a page on another site is driving the
+// browser.
+function normalizeAuthority(value, protocol) {
+  let host = String(value || '').trim().toLowerCase();
+  if (!host) return '';
+  if (protocol === 'https:' && host.endsWith(':443')) host = host.slice(0, -4);
+  if (protocol === 'http:' && host.endsWith(':80')) host = host.slice(0, -3);
+  return host;
+}
+
+function originMatchesRequest(req, origin) {
+  let parsed;
+  try {
+    parsed = new URL(String(origin));
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+  const forwardedProto = firstHeader(req.headers['x-forwarded-proto']).toLowerCase();
+  const expectedProto = forwardedProto === 'https' || forwardedProto === 'http'
+    ? `${forwardedProto}:`
+    : req.socket?.encrypted ? 'https:' : 'http:';
+  if (parsed.protocol !== expectedProto) return false;
+
+  const originHost = normalizeAuthority(parsed.host, parsed.protocol);
+  for (const raw of [req.headers.host, firstHeader(req.headers['x-forwarded-host'])]) {
+    const host = normalizeAuthority(raw, expectedProto);
+    if (host && host === originHost) return true;
+  }
+  return false;
+}
+
+function sessionRequestAllowed(req) {
+  const site = String(req.headers['sec-fetch-site'] || '').toLowerCase();
+  if (site && site !== 'same-origin' && site !== 'none') return false;
+  const origin = req.headers.origin;
+  if (origin && !originMatchesRequest(req, origin)) return false;
+  return true;
+}
+
+function authSnapshot(req) {
+  const local = isLocalRequest(req);
+  const bearer = bearerFrom(req);
+  const bearerOk = bearer !== null && auth.verifyToken(bearer);
+  const session = auth.hasSession(req);
+  const authenticated = bearerOk || session;
+  return {
+    configured: auth.configured,
+    authenticated,
+    local,
+    access: local || authenticated || !auth.configured,
+  };
+}
+
+function authorizeProxyRequest(req, res) {
+  // 1. Loopback (same machine / container browser) — always allowed.
+  if (isLocalRequest(req)) return true;
+
+  // 2. API clients may present the admin token directly.
+  const bearer = bearerFrom(req);
+  if (bearer !== null) {
+    if (auth.verifyToken(bearer)) return true;
+    const block = auth.loginBlock(req);
+    if (block.blocked) {
+      res.setHeader('Retry-After', String(block.retryAfterSeconds));
+      sendJson(res, 429, { error: 'too many failed admin attempts; try again later', code: 'rate_limited' });
+      return false;
+    }
+    auth.recordFailure(req);
+    sendJson(res, 401, { error: 'invalid admin token', code: 'invalid_token' });
+    return false;
+  }
+
+  // 3. Signed-in admin browser session (HttpOnly SameSite=Strict cookie).
+  if (auth.hasSession(req)) {
+    if (!sessionRequestAllowed(req)) {
+      sendJson(res, 403, { error: 'cross-site request blocked', code: 'cross_site_blocked' });
+      return false;
+    }
+    return true;
+  }
+
+  // 4. No remote admin configured: keep the pool local-only.
+  if (!auth.configured) {
+    sendJson(res, 403, {
+      error: 'proxy pool is local-only on this server (set MULTIWATCH_ADMIN_TOKEN to manage it remotely)',
+      code: 'local_only',
+    });
+    return false;
+  }
+  sendJson(res, 401, { error: 'admin sign-in required to manage the proxy pool', code: 'admin_required' });
+  return false;
+}
+
+async function handleAuthApi(req, res, pathname) {
+  if (pathname === '/api/auth/status') {
+    if (req.method !== 'GET' && req.method !== 'HEAD') {
+      res.setHeader('Allow', 'GET, HEAD');
+      sendJson(res, 405, { error: 'method not allowed' });
+      return true;
+    }
+    sendJson(res, 200, authSnapshot(req));
+    return true;
+  }
+
+  if (pathname === '/api/auth/login') {
+    if (req.method !== 'POST') {
+      res.setHeader('Allow', 'POST');
+      sendJson(res, 405, { error: 'method not allowed' });
+      return true;
+    }
+    if (!auth.configured) {
+      sendJson(res, 403, {
+        error: 'remote admin is not configured on this server (set MULTIWATCH_ADMIN_TOKEN)',
+        code: 'admin_not_configured',
+      });
+      return true;
+    }
+    if (!sessionRequestAllowed(req)) {
+      sendJson(res, 403, { error: 'cross-site request blocked', code: 'cross_site_blocked' });
+      return true;
+    }
+    if (hasRequestBody(req) && !isJsonContentType(req)) {
+      sendJson(res, 415, { error: 'Content-Type must be application/json' });
+      return true;
+    }
+    const block = auth.loginBlock(req);
+    if (block.blocked) {
+      res.setHeader('Retry-After', String(block.retryAfterSeconds));
+      sendJson(res, 429, {
+        error: 'too many failed sign-in attempts; try again later',
+        code: 'rate_limited',
+        retryAfterSeconds: block.retryAfterSeconds,
+      });
+      return true;
+    }
+    const body = await readBody(req);
+    if (!body || typeof body !== 'object' || Array.isArray(body) || typeof body.token !== 'string' || !body.token) {
+      sendJson(res, 400, { error: 'token is required', code: 'token_required' });
+      return true;
+    }
+    if (!auth.verifyToken(body.token.trim())) {
+      auth.recordFailure(req);
+      sendJson(res, 401, { error: 'invalid admin token', code: 'invalid_token' });
+      return true;
+    }
+    auth.clearFailures(req);
+    res.setHeader('Set-Cookie', auth.createSession(req, { secure: isSecureRequest(req) }));
+    sendJson(res, 200, {
+      configured: true,
+      authenticated: true,
+      local: isLocalRequest(req),
+      access: true,
+    });
+    return true;
+  }
+
+  if (pathname === '/api/auth/logout') {
+    if (req.method !== 'POST') {
+      res.setHeader('Allow', 'POST');
+      sendJson(res, 405, { error: 'method not allowed' });
+      return true;
+    }
+    if (!sessionRequestAllowed(req)) {
+      sendJson(res, 403, { error: 'cross-site request blocked', code: 'cross_site_blocked' });
+      return true;
+    }
+    res.setHeader('Set-Cookie', auth.destroySession(req, { secure: isSecureRequest(req) }));
+    sendJson(res, 200, { ok: true, authenticated: false, access: isLocalRequest(req) || !auth.configured });
+    return true;
+  }
+
+  return false;
+}
+
 const server = createServer(async (req, res) => {
   applySecurityHeaders(res);
 
@@ -287,10 +491,13 @@ const server = createServer(async (req, res) => {
     }
     const { pathname } = url;
 
+    if (pathname === '/api/auth' || pathname.startsWith('/api/auth/')) {
+      if (await handleAuthApi(req, res, pathname)) return;
+      return sendJson(res, 404, { error: 'not found' });
+    }
+
     if (pathname === '/api/proxies' || pathname.startsWith('/api/proxies/')) {
-      if (!isLocalRequest(req)) {
-        return sendJson(res, 403, { error: 'proxy pool is managed from localhost only' });
-      }
+      if (!authorizeProxyRequest(req, res)) return;
       if ((req.method === 'POST' || req.method === 'PUT')
         && hasRequestBody(req)
         && !isJsonContentType(req)) {
@@ -370,6 +577,9 @@ server.on('error', (error) => {
 
 server.listen(PORT, HOST, () => {
   console.log(`Multiwatch on http://${HOST === '127.0.0.1' || HOST === '::1' ? HOST : 'localhost'}:${PORT}  (state backend: ${backend})`);
+  console.log(auth.configured
+    ? 'Proxy pool admin: local or MULTIWATCH_ADMIN_TOKEN sign-in (POST /api/auth/login)'
+    : 'Proxy pool: local-only (set MULTIWATCH_ADMIN_TOKEN to manage it remotely)');
   startBridge().then((info) => {
     if (info.running) {
       console.log(`Proxy bridge on ${info.url}  (POST /api/proxies/harvest to fill the pool)`);
