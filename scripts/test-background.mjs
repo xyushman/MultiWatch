@@ -53,7 +53,7 @@ class FakeChild extends EventEmitter {
   }
 }
 
-function makeHarness({ env = {}, file, profileRoot, respawnDelayMs = 40 } = {}) {
+function makeHarness({ env = {}, file, profileRoot, respawnDelayMs = 40, options = {} } = {}) {
   const spawns = [];
   let pid = 5000;
   const spawnProcess = (cmd, args, options) => {
@@ -99,6 +99,7 @@ function makeHarness({ env = {}, file, profileRoot, respawnDelayMs = 40 } = {}) 
     respawnDelayMs,
     killGraceMs: 30,
     quiet: true,
+    ...options,
   });
   return { manager, spawns };
 }
@@ -477,6 +478,78 @@ async function main() {
   assert.equal(envSnap3.screens, 2);
   assert.equal(hEnv3.spawns.length, 2);
   await hEnv3.manager.stop();
+
+  // ---- Stall watchdog: frozen playback rotates proxy and respawns ----------
+  // A dead proxy can leave the worker alive and reporting a frozen currentTime
+  // (playerState -1/3). The server watchdog must rotate the screen's proxy and
+  // restart the worker instead of reporting "waiting" forever.
+  const stallCalls = [];
+  const hStall = makeHarness({
+    file: path.join(tmp, 'stall.json'),
+    profileRoot: path.join(tmp, 'stall-profiles'),
+    options: {
+      stallMs: 40,
+      cycleScreen: async (index, count) => {
+        stallCalls.push({ index, count });
+        return { ok: true };
+      },
+    },
+  });
+  await hStall.manager.init();
+  await hStall.manager.updateConfig({
+    enabled: true,
+    video: 'jNQXAC9IVRw',
+    screens: 1,
+    proxyCount: 7,
+    retrySeconds: 15,
+  });
+  const stalledSpawn = hStall.spawns[0];
+  const stallBase = {
+    screen: 1,
+    session: stalledSpawn.session,
+    videoKey: 'youtube:jNQXAC9IVRw',
+    duration: 300,
+    phase: 'waiting',
+  };
+  // Advancing currentTime is healthy playback: no recovery even past stallMs.
+  await hStall.manager.report({ ...stallBase, currentTime: 10, playerState: 1 });
+  await sleep(60);
+  await hStall.manager.report({ ...stallBase, currentTime: 11, playerState: 1 });
+  assert.equal(stallCalls.length, 0, 'advancing playback is not treated as a stall');
+  // Frozen at 11s with playerState -1 (unstarted/frozen) across the window.
+  await sleep(60);
+  await hStall.manager.report({ ...stallBase, currentTime: 11, playerState: -1 });
+  await waitFor(() => stallCalls.length === 1, 'stall cycle call');
+  assert.deepEqual(stallCalls[0], { index: 0, count: 7 });
+  await waitFor(() => hStall.spawns.length === 2, 'respawn after stall');
+  const stallRespawn = hStall.spawns[1];
+  assert.equal(stallRespawn.screen, 1);
+  assert.notEqual(stallRespawn.session, stalledSpawn.session);
+  const snapStall = await hStall.manager.snapshot();
+  assert.equal(snapStall.workers[0].stallCount, 1);
+  // A cycling/retrying worker is not stalled; its phase resets the timer.
+  const stallSession2 = stallRespawn.session;
+  await hStall.manager.report({
+    screen: 1,
+    session: stallSession2,
+    videoKey: 'youtube:jNQXAC9IVRw',
+    currentTime: 5,
+    duration: 300,
+    playerState: 0,
+    phase: 'cycling',
+  });
+  await sleep(60);
+  await hStall.manager.report({
+    screen: 1,
+    session: stallSession2,
+    videoKey: 'youtube:jNQXAC9IVRw',
+    currentTime: 5,
+    duration: 300,
+    playerState: 0,
+    phase: 'cycling',
+  });
+  assert.equal(stallCalls.length, 1, 'cycling phase is not treated as a stall');
+  await hStall.manager.stop();
 
   // ---- Disabled server ------------------------------------------------------
   const hOff = makeHarness({

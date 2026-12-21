@@ -36,6 +36,7 @@ import {
   flushPool,
   getScreenBridgePort,
   startScreenBridge,
+  cycleScreenEgress,
 } from './proxy-pool.js';
 import { createAdminAuth, MIN_ADMIN_TOKEN_LENGTH } from './auth.js';
 
@@ -69,6 +70,9 @@ const background = createBackgroundManager({
   port: PORT,
   bridgePortFor: (index) => getScreenBridgePort(index),
   prepareWorker: (index) => startScreenBridge(index),
+  // Stall fallback: if a worker page stops advancing for too long, rotate
+  // that screen's proxy through the pool before respawning the worker.
+  cycleScreen: (index, count) => cycleScreenEgress(index, { count }),
   // Keep the shared wall state (/api/state, and therefore /api/cloud) aligned
   // with what the background workers are actually playing. A browser opening
   // the app on any device adopts this wall and attaches to the live workers.
@@ -700,8 +704,11 @@ function fatal(kind, error) {
     console.error(`[multiwatch] ${kind} during shutdown:`, error);
     return;
   }
-  console.error(`[multiwatch] ${kind}:`, error);
-  shutdown(kind, 1);
+  // Panel hosts (Altare/Heliactyl/Pterodactyl) leave a crashed container
+  // Stopped instead of restarting it. A stray rejection/exception in a timer
+  // or proxy callback must not take down the 24/7 player, so log and keep
+  // serving; real startup failures still exit through server.on('error').
+  console.error(`[multiwatch] ${kind} (continuing):`, error);
 }
 
 process.on('SIGINT', () => { shutdown('SIGINT', 0); });

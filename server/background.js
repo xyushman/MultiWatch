@@ -332,6 +332,12 @@ export function createBackgroundManager(options = {}) {
     || ((index) => 8900 + index);
   const syncSharedState = options.syncSharedState || null;
   const prepareWorker = options.prepareWorker || null;
+  // Optional hook from index.js: rotate one screen's proxy through the pool
+  // when the server-side stall watchdog detects frozen playback.
+  const cycleScreen = options.cycleScreen || null;
+  const stallMs = options.stallMs != null
+    ? Math.max(10, finiteNumber(options.stallMs, 90_000))
+    : Math.max(5000, finiteNumber(env.MULTIWATCH_STALL_MS, 90_000));
 
   let port = finiteNumber(options.port, finiteNumber(env.PORT, 8787)) || 8787;
   let config = defaultConfig();
@@ -582,10 +588,12 @@ export function createBackgroundManager(options = {}) {
     scheduleRespawn(index, worker);
   }
 
-  function scheduleRespawn(index, worker) {
+  function scheduleRespawn(index, worker, { delayMs = null } = {}) {
     if (stopped) return;
     clearWorkerTimer(worker);
-    const delay = Math.min(30000, respawnBaseMs * Math.max(1, 2 ** Math.min(4, worker.restarts || 0)));
+    const delay = delayMs != null
+      ? Math.max(0, delayMs)
+      : Math.min(30000, respawnBaseMs * Math.max(1, 2 ** Math.min(4, worker.restarts || 0)));
     worker.backoffMs = delay;
     worker.retryTimer = setTimeout(() => {
       worker.retryTimer = null;
@@ -617,6 +625,7 @@ export function createBackgroundManager(options = {}) {
         session: null,
         startedAt: null,
         restarts: previous?.restarts || 0,
+        stallCount: previous?.stallCount || 0,
         status: 'error',
         lastError: `cannot create profile directory: ${err.message}`,
         playback: null,
@@ -660,6 +669,10 @@ export function createBackgroundManager(options = {}) {
       intentional: false,
       retryTimer: null,
       stderrTail: [],
+      progressTime: 0,
+      progressAt: Date.now(),
+      stallRecovering: false,
+      stallCount: previous?.stallCount || 0,
     };
     workers.set(index, worker);
 
@@ -785,6 +798,7 @@ export function createBackgroundManager(options = {}) {
         pid: worker.child?.pid ?? null,
         startedAt: worker.startedAt,
         restarts: worker.restarts || 0,
+        stallCount: worker.stallCount || 0,
         reportAgeMs: worker.lastReportAt ? Math.max(0, now - worker.lastReportAt) : null,
         position,
         playback: playback ? {
@@ -925,6 +939,68 @@ export function createBackgroundManager(options = {}) {
     return snapshot();
   }
 
+  // Server-side stall watchdog: a worker page can stay alive and keep posting
+  // heartbeats while its player is frozen on a dead proxy (playerState -1/3,
+  // currentTime stuck). When progress stops for `stallMs`, rotate the screen's
+  // proxy through the pool and respawn the worker so it reloads through the
+  // new bridge route. The page's own stall watchdog normally reacts first
+  // (30s); this is the fallback when the page itself is wedged.
+  function trackProgress(worker, pb, now) {
+    const active = pb.phase === 'waiting' && pb.playerState !== 0;
+    if (!active) {
+      worker.progressTime = pb.currentTime;
+      worker.progressAt = now;
+      return;
+    }
+    const moved = pb.currentTime > (worker.progressTime || 0) + 0.25
+      || pb.currentTime < (worker.progressTime || 0) - 1;
+    if (moved || !worker.progressAt) {
+      worker.progressTime = pb.currentTime;
+      worker.progressAt = now;
+      return;
+    }
+    if (worker.stallRecovering) return;
+    if (now - worker.progressAt < stallMs) return;
+    recoverStalledWorker(worker, pb);
+  }
+
+  function recoverStalledWorker(worker, pb) {
+    const index = worker.index;
+    worker.stallRecovering = true;
+    worker.stallCount = (worker.stallCount || 0) + 1;
+    log(`screen ${index + 1} playback stalled at ${pb.currentTime}s; rotating proxy and restarting worker`);
+    (async () => {
+      if (cycleScreen) {
+        try {
+          await cycleScreen(index, config.proxyCount);
+        } catch (err) {
+          log(`screen ${index + 1} stall cycle failed: ${err?.message || err}`);
+        }
+      }
+      const current = workers.get(index);
+      if (!current || current !== worker || stopped) return;
+      clearWorkerTimer(worker);
+      const oldChild = worker.child;
+      if (oldChild) {
+        // Detach before killing so onWorkerExit does not schedule a second
+        // respawn; this path owns the restart.
+        worker.child = null;
+        worker.intentional = true;
+        killChild(oldChild);
+      }
+      worker.playback = null;
+      worker.lastReportAt = null;
+      worker.progressTime = 0;
+      worker.progressAt = 0;
+      worker.session = null;
+      scheduleRespawn(index, worker, { delayMs: Math.min(respawnBaseMs, 1500) });
+    })().catch((err) => {
+      log(`screen ${index + 1} stall recovery failed: ${err?.message || err}`);
+    }).finally(() => {
+      worker.stallRecovering = false;
+    });
+  }
+
   async function report(body = {}) {
     await ensureReady();
     if (!body || typeof body !== 'object' || Array.isArray(body)) {
@@ -964,6 +1040,7 @@ export function createBackgroundManager(options = {}) {
     worker.lastReportAt = now;
     worker.lastError = null;
     if (worker.status !== 'running') worker.status = 'running';
+    trackProgress(worker, pb, now);
     resume[String(index)] = {
       videoKey: config.video.key,
       currentTime: pb.currentTime,

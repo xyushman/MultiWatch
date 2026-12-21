@@ -98,7 +98,13 @@ let awaitingReplaySince = 0;
 // stays on YouTube's initial unstarted state, rotate again instead of hanging.
 const REPLAY_START_TIMEOUT_MS = 30_000;
 const INITIAL_START_TIMEOUT_MS = 30_000;
+// Once the video has started, a dead proxy or a stuck YouTube stream can leave
+// the player frozen (playerState -1/3 or a currentTime that never advances).
+// Treat that like a failed replay and rotate instead of hanging forever.
+const STALL_TIMEOUT_MS = 30_000;
 let playerWaitSince = Date.now();
+let lastProgressTime = -1;
+let lastProgressAt = Date.now();
 let currentIframe = null;
 let frameKey = '';
 let frameHeard = false;
@@ -227,6 +233,8 @@ async function startCycle(trigger = 'ended') {
   detail.value = `Verifying ${proxyCount.value} fresh proxies and switching ${getScreenNumber() ? `screen ${getScreenNumber()}'s` : ''} exit…`;
   if (trigger === 'ended') {
     pushLog('Video ended — fetching fresh verified proxies…');
+  } else if (trigger === 'stalled') {
+    pushLog('Playback stalled — rotating proxy and replaying…');
   } else {
     pushLog('Retrying proxy switch…');
   }
@@ -336,7 +344,15 @@ function handleMessage(event) {
     const next = { ...playerInfo.value, at: Date.now() };
     const cur = Number(data.info.currentTime);
     const dur = Number(data.info.duration);
-    if (Number.isFinite(cur) && cur >= 0) next.currentTime = cur;
+    if (Number.isFinite(cur) && cur >= 0) {
+      next.currentTime = cur;
+      // Track real forward progress; a remount/seek backwards also counts as
+      // movement so the stall watchdog restarts its timer.
+      if (cur > lastProgressTime + 0.25 || cur < lastProgressTime - 1) {
+        lastProgressTime = cur;
+        lastProgressAt = Date.now();
+      }
+    }
     if (Number.isFinite(dur) && dur >= 0) next.duration = dur;
     if (state !== null) next.playerState = state;
     playerInfo.value = next;
@@ -376,6 +392,8 @@ function tickAttach() {
     frameKey = '';
     frameHeard = false;
     seenPlaying = false;
+    lastProgressTime = -1;
+    lastProgressAt = Date.now();
     playerInfo.value = { currentTime: 0, duration: 0, playerState: null, at: Date.now() };
     if (iframe) {
       iframe.addEventListener('load', () => {
@@ -393,6 +411,8 @@ function tickAttach() {
     frameKey = key;
     frameHeard = false;
     seenPlaying = false;
+    lastProgressTime = -1;
+    lastProgressAt = Date.now();
     // Keep awaitingReplay set across a loop-mode remount so handleMessage can
     // clear it when the new player starts, or the watchdog below can retry.
     playerInfo.value = { currentTime: 0, duration: 0, playerState: null, at: Date.now() };
@@ -408,6 +428,14 @@ function tickAttach() {
     && playerWaitSince && Date.now() - playerWaitSince > INITIAL_START_TIMEOUT_MS) {
     playerWaitSince = 0;
     scheduleRetry('The video did not start through the current proxy within 30s.');
+  } else if (seenPlaying && !awaitingReplay && phase.value === 'waiting'
+    && playerInfo.value.playerState !== 0
+    && Date.now() - lastProgressAt > STALL_TIMEOUT_MS) {
+    // The player was running but stopped advancing (dead proxy, stalled
+    // stream, or a YouTube error state). Rotate the proxy and remount.
+    lastProgressAt = Date.now();
+    pushLog('Playback stalled — rotating proxy and replaying.', 'error');
+    startCycle('stalled');
   }
 
   // If the iframe never acknowledges (e.g. the postMessage was sent while the
@@ -434,6 +462,8 @@ export function initLoopMode(store) {
   // URL overrides may have just enabled loop mode; arm the initial-start
   // watchdog after applying them (localStorage may still say loop is off).
   playerWaitSince = enabled.value ? Date.now() : 0;
+  lastProgressTime = -1;
+  lastProgressAt = Date.now();
   if (!screenWindow) {
     persistConfig({ enabled: enabled.value, proxyCount: proxyCount.value, retrySeconds: retrySeconds.value });
   }
