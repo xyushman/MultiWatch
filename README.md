@@ -318,9 +318,12 @@ browser profile:
 ```
 
 The server assigns each screen a different proxy entry and, when the pool has
-enough unique exits, a different **exit IP** per screen. Harvest and cycle
-prefer verified exit IPs that are not already in the pool and spread tests
-across hosts so one host's ports do not crowd out the batch. The pool still
+enough unique exits, a different **exit IP** per screen. Before opening windows
+the launcher checks the pool and, if it has fewer working exit IPs than
+screens, runs one fresh verification cycle (up to about 50s) and warns if the
+pool still cannot cover every screen. Harvest and cycle prefer verified exit
+IPs that are not already in the pool and spread tests across hosts so one
+host's ports do not crowd out the batch. The pool still
 needs at least one unique exit IP per screen: free lists often expose many
 ports on one host (all sharing an exit), so for nine distinct-IP screens add
 nine custom proxies with different exits or refresh the pool with

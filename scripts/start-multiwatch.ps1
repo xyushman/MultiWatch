@@ -657,6 +657,42 @@ if ($ScreenWindows) {
     }
   }
 
+  # One distinct exit IP per screen window, when the pool can supply them.
+  # The server already prefers unique proxies/exits; this gives it enough
+  # verified entries before the windows attach.
+  $capacityBase = if ($poolBase) { $poolBase } else { 'http://127.0.0.1:8787' }
+  $readyExits = @()
+  for ($attempt = 0; $attempt -lt 2; $attempt++) {
+    $poolSnap = $null
+    try { $poolSnap = Invoke-RestMethod -Uri "$capacityBase/api/proxies" -TimeoutSec 15 } catch { }
+    if ($poolSnap) {
+      $readyExits = @($poolSnap.entries | Where-Object { $_.status -eq 'ok' -and $_.exitIp -and -not $_.stale } | Select-Object -ExpandProperty exitIp -Unique)
+      if ($readyExits.Count -ge $screenCount) { break }
+    }
+    if ($attempt -eq 0) {
+      Write-Host ("Proxy pool has {0}/{1} distinct exit IPs - verifying fresh proxies (up to ~50s)..." -f $readyExits.Count, $screenCount) -ForegroundColor Cyan
+      try {
+        $cycleBody = '{"count":' + [Math]::Max($screenCount, 1) + '}'
+        $cycleRes = Invoke-RestMethod -Uri "$capacityBase/api/proxies/cycle" -Method Post -ContentType 'application/json' -Body $cycleBody -TimeoutSec 80
+        if ($cycleRes -and $cycleRes.cycle -and $cycleRes.cycle.ok) {
+          Write-Host ("Verified {0} fresh proxies ({1} distinct exits)." -f $cycleRes.cycle.verified, $cycleRes.cycle.uniqueExits) -ForegroundColor Green
+        } elseif ($cycleRes -and $cycleRes.cycle -and $cycleRes.cycle.error) {
+          Write-Warning "Proxy cycle: $($cycleRes.cycle.error)"
+        }
+      } catch {
+        Write-Warning "Proxy cycle failed: $($_.Exception.Message)"
+      }
+    }
+  }
+  if ($poolSnap) {
+    $readyExits = @($poolSnap.entries | Where-Object { $_.status -eq 'ok' -and $_.exitIp -and -not $_.stale } | Select-Object -ExpandProperty exitIp -Unique)
+  }
+  if ($readyExits.Count -lt $screenCount) {
+    Write-Warning ("Only {0} distinct working exit IPs are available for {1} screens. Screens will share proxies until more verify; add {1}+ custom proxies with different exits in Settings -> Proxy pool for guaranteed unique IPs." -f $readyExits.Count, $screenCount)
+  } else {
+    Write-Host ("Proxy pool ready: {0} distinct exit IPs for {1} screens." -f $readyExits.Count, $screenCount) -ForegroundColor Green
+  }
+
   $videoQuery = @{}
   if ($Video) {
     $videoId = Get-YouTubeVideoId -Value $Video
