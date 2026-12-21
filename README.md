@@ -487,7 +487,7 @@ loop URL locally:
 node deploy/loop-url.mjs 'https://youtu.be/<id>' --proxies 15 --retry 15
 ```
 
-### Docker, Fly.io and Lightning AI
+### Docker, Fly.io, Altare and Lightning AI
 
 The repo ships a production container image: Node server + local proxy bridge
 + server-managed headless Chromium background worker(s) in one image. The image
@@ -607,6 +607,13 @@ playback on that server.
   the no-card trial stops Machines after 5 minutes, and the real cost is
   ≈ $13.6/month minus the $5 Free-plan allowance. See
   [deploy/fly.md](deploy/fly.md).
+- **Altare.gg Docker Apps** — free plan gives one always-on app with 4 GiB RAM,
+  125% CPU and 15 GiB disk (no app hibernation; phone link required until first
+  purchase). The `Publish GHCR image` workflow pushes
+  `ghcr.io/xyushman/multiwatch:latest`; create a Docker App with port `8787`,
+  Data folder `/data`, `MW_VIDEO`, and `MW_BACKGROUND_SCREENS=1`. One worker
+  fits Always Free; nine screens need Altare Max plus distinct proxies. See
+  [deploy/altare-gg.md](deploy/altare-gg.md).
 - **Lightning AI** — free CPU Studio, 16 GB RAM, no card, but it restarts every
   4 hours. `deploy/lightning/start-wall.sh` rebuilds or reloads the saved image
   and `deploy/lightning/on_start.sh` relaunches the wall on every Studio start.
@@ -726,6 +733,7 @@ npm run test:screen  # per-screen proxy API test over a temporary local server
 - `deploy/vps-loop.sh` - VPS installer: Node/Chromium, build, env, systemd server unit
 - `deploy/systemd/` - `multiwatch.service` (and legacy `multiwatch-kiosk.service`) templates
 - `deploy/altare.md` - VPS runbook (sync, install, verify, operate, troubleshoot)
+- `deploy/altare-gg.md` - Altare.gg Docker App runbook (GHCR image, console settings, 24/7 notes)
 - `deploy/oracle-free.md` - Oracle Always Free: signup, shape, keep-it-free rules, idle guard
 - `deploy/lightning.md` - Lightning AI Studio: Docker build/save/reload across 4-hour restarts
 - `deploy/fly.md` - Fly.io costs, deploy, verify and caveats
