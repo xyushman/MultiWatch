@@ -737,11 +737,33 @@ async function loadFreeList({ force = false, includeProxifly = true, maxAgeMs = 
     throw new Error(lastErrors.length ? lastErrors.join('; ') : 'no free proxy sources returned candidates');
   }
 
-  // Keep source order (Monosans lists lead with the freshest live entries;
-  // Proxifly is the slower fallback), so the harvest verifies live candidates
-  // first instead of spending its budget on a random dead sample.
-  candidateCache = { at: Date.now(), list: merged, lastErrors, sourcesKey };
-  return merged;
+  // Spread candidates across hosts (round-robin while preserving source
+  // order) so one host exposing many ports does not dominate the test batch;
+  // several ports on one host usually share a single exit IP.
+  const spread = [];
+  const byHost = new Map();
+  for (const candidate of merged) {
+    const bucket = byHost.get(candidate.host);
+    if (bucket) bucket.push(candidate);
+    else byHost.set(candidate.host, [candidate]);
+  }
+  const hostQueues = [...byHost.values()];
+  for (let round = 0; spread.length < merged.length; round += 1) {
+    let added = false;
+    for (const queue of hostQueues) {
+      if (round < queue.length) {
+        spread.push(queue[round]);
+        added = true;
+      }
+    }
+    if (!added) break;
+  }
+
+  // Host-spread order still leads with the freshest live sources (Monosans),
+  // then Proxifly as the slower fallback, instead of spending the test budget
+  // on a random dead sample.
+  candidateCache = { at: Date.now(), list: spread, lastErrors, sourcesKey };
+  return spread;
 }
 
 async function getCandidates(max) {
@@ -890,6 +912,8 @@ async function runHarvest(reason = 'manual', { limit = 5, maxCandidates = 36 } =
 
     pruneDeadFreeEntries();
     const queue = [...candidates];
+    const seenExits = new Set();
+    const pendingDuplicates = [];
     let stop = false;
 
     const worker = async () => {
@@ -899,15 +923,24 @@ async function runHarvest(reason = 'manual', { limit = 5, maxCandidates = 36 } =
         progress.tested += 1;
         try {
           const tested = await testCandidate(candidate, 8000);
-          if (!stop) {
-            const geo = await lookupGeo(tested.probe.exitIp);
-            if (!stop) {
+          const exitIp = tested.probe.exitIp || null;
+          if (exitIp && !seenExits.has(exitIp)) {
+            const geo = await lookupGeo(exitIp);
+            if (!stop && !seenExits.has(exitIp)) {
+              seenExits.add(exitIp);
               const entry = addHarvestedEntry(candidate, tested, geo);
               if (entry) {
                 progress.verified += 1;
                 progress.added += 1;
               }
+              if (progress.verified >= limit) stop = true;
+              continue;
             }
+          }
+          // Prefer previously unseen exit IPs; keep same-exit verified
+          // candidates as overflow in case unique exits run out.
+          if (!stop && pendingDuplicates.length < 64) {
+            pendingDuplicates.push({ candidate, tested });
           }
         } catch (err) {
           failedCandidates.set(candidateKey(candidate), Date.now());
@@ -918,6 +951,23 @@ async function runHarvest(reason = 'manual', { limit = 5, maxCandidates = 36 } =
     };
 
     await Promise.all(Array.from({ length: Math.min(6, candidates.length) }, worker));
+
+    // Fill the remainder from verified same-exit candidates only when the
+    // source list could not supply `limit` distinct exits.
+    if (progress.verified < limit) {
+      for (const item of pendingDuplicates) {
+        if (progress.verified >= limit) break;
+        try {
+          const geo = await lookupGeo(item.tested.probe.exitIp);
+          const entry = addHarvestedEntry(item.candidate, item.tested, geo);
+          if (entry) {
+            progress.verified += 1;
+            progress.added += 1;
+          }
+        } catch { /* skip this candidate */ }
+      }
+    }
+
     progress.running = false;
     ensureActiveSelection();
     result = {
@@ -987,7 +1037,13 @@ function candidateLimitFor(count) {
 }
 
 async function gatherCycleResults({ count, deadlineAt }) {
-  const results = [];
+  // Prefer proxies that exit from distinct IPs: free lists often contain many
+  // ports on the same host/exit, which would give several screens the same IP.
+  // Same-exit verified proxies are kept as overflow and only used when the
+  // source lists cannot fill `count` with distinct exits.
+  const uniqueResults = [];
+  const overflowResults = [];
+  const seenExits = new Set();
   const tried = new Set();
   let tested = 0;
   let lastError = null;
@@ -1004,6 +1060,7 @@ async function gatherCycleResults({ count, deadlineAt }) {
       if (failedAt && now - failedAt < 10 * 60 * 1000) continue;
       queue.push(candidate);
     }
+    if (!queue.length) return;
 
     let stop = false;
     const worker = async () => {
@@ -1012,11 +1069,15 @@ async function gatherCycleResults({ count, deadlineAt }) {
         tested += 1;
         try {
           const testedResult = await testCandidate(candidate, CYCLE_TEST_TIMEOUT_MS);
-          if (stop || results.length >= count) continue;
-          const geo = await lookupGeo(testedResult.probe.exitIp);
-          if (stop || results.length >= count) continue;
-          results.push({ candidate, result: testedResult, geo });
-          if (results.length >= count) stop = true;
+          if (stop) continue;
+          const exitIp = testedResult.probe.exitIp || null;
+          if (exitIp && !seenExits.has(exitIp)) {
+            seenExits.add(exitIp);
+            uniqueResults.push({ candidate, result: testedResult });
+            if (uniqueResults.length >= count) stop = true;
+          } else if (overflowResults.length < count * 4) {
+            overflowResults.push({ candidate, result: testedResult });
+          }
         } catch (err) {
           failedCandidates.set(candidateKey(candidate), Date.now());
           lastError = describeError(err);
@@ -1042,8 +1103,8 @@ async function gatherCycleResults({ count, deadlineAt }) {
   }
 
   // Fallback: add Proxifly's elite list if the fast lists could not fill the
-  // batch (or their fetch failed).
-  if (results.length < count && Date.now() < deadlineAt) {
+  // batch with distinct exits (or their fetch failed).
+  if (uniqueResults.length < count && Date.now() < deadlineAt) {
     try {
       const fallbackList = await loadFreeList({
         includeProxifly: true,
@@ -1055,7 +1116,23 @@ async function gatherCycleResults({ count, deadlineAt }) {
     }
   }
 
-  return { results: results.slice(0, count), tested, lastError };
+  const chosen = uniqueResults.slice(0, count);
+  if (chosen.length < count) {
+    for (const item of overflowResults) {
+      if (chosen.length >= count) break;
+      chosen.push(item);
+    }
+  }
+
+  const results = [];
+  for (const item of chosen) {
+    const geo = await lookupGeo(item.result.probe.exitIp);
+    results.push({ candidate: item.candidate, result: item.result, geo });
+  }
+  const uniqueExits = new Set(
+    results.map((r) => r.result?.probe?.exitIp).filter(Boolean),
+  ).size;
+  return { results, tested, lastError, uniqueExits };
 }
 
 function commitCycle(results, { assignActive = true } = {}) {
@@ -1144,7 +1221,7 @@ async function runCycle({ count = CYCLE_RESULTS_DEFAULT } = {}, commitOptions = 
   };
 
   try {
-    const { results, tested, lastError } = await gatherCycleResults({ count: wanted, deadlineAt });
+    const { results, tested, lastError, uniqueExits } = await gatherCycleResults({ count: wanted, deadlineAt });
     progress.tested = tested;
     progress.verified = results.length;
 
@@ -1153,6 +1230,7 @@ async function runCycle({ count = CYCLE_RESULTS_DEFAULT } = {}, commitOptions = 
         ok: false,
         requested: wanted,
         verified: 0,
+        uniqueExits: 0,
         tested,
         elapsedMs: Date.now() - startedAt,
         error: lastError || 'no working free proxies verified',
@@ -1165,6 +1243,7 @@ async function runCycle({ count = CYCLE_RESULTS_DEFAULT } = {}, commitOptions = 
         ok: false,
         requested: wanted,
         verified: 0,
+        uniqueExits: 0,
         tested,
         elapsedMs: Date.now() - startedAt,
         error: 'pool is full of custom proxies; cycle needs room for verified free entries',
@@ -1175,6 +1254,7 @@ async function runCycle({ count = CYCLE_RESULTS_DEFAULT } = {}, commitOptions = 
       ok: true,
       requested: wanted,
       verified: results.length,
+      uniqueExits: uniqueExits ?? null,
       tested,
       elapsedMs: Date.now() - startedAt,
       error: null,
@@ -1185,6 +1265,7 @@ async function runCycle({ count = CYCLE_RESULTS_DEFAULT } = {}, commitOptions = 
       ok: false,
       requested: wanted,
       verified: 0,
+      uniqueExits: 0,
       tested: progress.tested,
       elapsedMs: Date.now() - startedAt,
       error: describeError(err),
@@ -1438,16 +1519,31 @@ function pickScreenEntry(index, { excludeIds = [], excludeExitIp = null } = {}) 
   const candidates = screenEntryCandidates(excludeIds);
   if (!candidates.length) return null;
   const usedByOthers = new Set();
+  const exitsByOthers = new Set();
   for (const [key, id] of Object.entries(state.screens)) {
-    if (Number(key) !== index && typeof id === 'string') usedByOthers.add(id);
+    if (Number(key) === index || typeof id !== 'string' || id === 'direct' || id === 'tor') continue;
+    usedByOthers.add(id);
+    const entry = state.entries.find((e) => e.id === id);
+    if (entry?.exitIp) exitsByOthers.add(entry.exitIp);
   }
-  const tiers = [
-    candidates.filter((e) => !usedByOthers.has(e.id) && (!excludeExitIp || e.exitIp !== excludeExitIp)),
-    candidates.filter((e) => !usedByOthers.has(e.id)),
-    candidates.filter((e) => !excludeExitIp || e.exitIp !== excludeExitIp),
+  const notExcludedExit = (e) => !excludeExitIp || e.exitIp !== excludeExitIp;
+  const unused = candidates.filter((e) => !usedByOthers.has(e.id));
+  const freshExits = candidates.filter((e) => !exitsByOthers.has(e.exitIp));
+  const slices = [
+    // Distinct proxy AND distinct exit IP from every other screen.
+    unused.filter((e) => !exitsByOthers.has(e.exitIp) && notExcludedExit(e)),
+    unused.filter((e) => !exitsByOthers.has(e.exitIp)),
+    unused.filter((e) => notExcludedExit(e)),
+    // Never share a proxy entry between screens while an unused one exists.
+    unused,
+    // Only when the pool has fewer entries than screens: still avoid a shared
+    // exit IP if possible.
+    freshExits.filter((e) => notExcludedExit(e)),
+    freshExits,
+    candidates.filter((e) => notExcludedExit(e)),
     candidates,
   ];
-  const pool = tiers.find((t) => t.length) || candidates;
+  const pool = slices.find((t) => t.length) || candidates;
   return pool[Math.abs(index) % pool.length];
 }
 

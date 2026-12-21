@@ -25,7 +25,7 @@ async function closeServer(server) {
   await new Promise((resolve) => server.close(() => resolve()));
 }
 
-function createSocks5Server({ auth = false } = {}) {
+function createSocks5Server({ auth = false, exitAddress = null } = {}) {
   const server = net.createServer((client) => {
     client.on('error', () => {});
     let buffer = Buffer.alloc(0);
@@ -94,7 +94,11 @@ function createSocks5Server({ auth = false } = {}) {
           client.off('data', onData);
           if (rest.length) client.unshift(rest);
           server.forwarded = (server.forwarded || 0) + 1;
-          const target = net.connect({ host, port }, () => {
+          const target = net.connect({
+            host,
+            port,
+            ...(exitAddress ? { localAddress: exitAddress } : {}),
+          }, () => {
             client.write(Buffer.from([0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0]));
             client.pipe(target);
             target.pipe(client);
@@ -138,7 +142,7 @@ function createSocks4Server() {
   return server;
 }
 
-function createHttpProxyServer() {
+function createHttpProxyServer({ exitAddress = null } = {}) {
   const server = net.createServer((client) => {
     client.on('error', () => {});
     let buffer = Buffer.alloc(0);
@@ -157,7 +161,11 @@ function createHttpProxyServer() {
         client.end('HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\n\r\n');
         return;
       }
-      const target = net.connect({ host: match[1], port: Number(match[2]) }, () => {
+      const target = net.connect({
+        host: match[1],
+        port: Number(match[2]),
+        ...(exitAddress ? { localAddress: exitAddress } : {}),
+      }, () => {
         server.forwarded = (server.forwarded || 0) + 1;
         client.write('HTTP/1.1 200 Connection Established\r\n\r\n');
         if (rest.length) target.write(rest);
@@ -174,7 +182,14 @@ function createHttpProxyServer() {
 function createTargetServer(seen) {
   return http.createServer((req, res) => {
     seen.push(`${req.method} ${req.url}`);
-    const body = JSON.stringify({ ip: '203.0.113.10', path: req.url });
+    // Mock proxies can bind an exit alias (127.0.0.11..19) so the echo reports
+    // a distinct exit IP per proxy, like real proxies behind different hosts.
+    const remote = String(req.socket.remoteAddress || '').replace(/^::ffff:/, '');
+    const octet = Number(remote.split('.').pop());
+    const ip = remote.startsWith('127.0.0.') && octet >= 11 && octet <= 19
+      ? `203.0.113.${octet}`
+      : '203.0.113.10';
+    const body = JSON.stringify({ ip, path: req.url });
     res.writeHead(200, {
       'Content-Type': 'application/json',
       'Content-Length': Buffer.byteLength(body),
@@ -351,7 +366,8 @@ async function findFreeScreenBase(count = 2) {
   }
   throw new Error('no free screen bridge port base found');
 }
-const screenBridgeBase = await findFreeScreenBase();
+const screenBridgeBase = await findFreeScreenBase(9);
+const exitProxies = [];
 
 const poolFile = path.join(os.tmpdir(), `multiwatch-pool-test-${process.pid}.json`);
 await fs.rm(poolFile, { force: true });
@@ -752,7 +768,49 @@ try {
   snap = await pool.getSnapshot();
   assert.equal(snap.entries.length, 4);
 
-  console.log('proxy pool tests passed: 3 custom entries, WARP chain, 4 Tor circuits, auto-switch, harvest, per-screen bridges + rotation guard, persistence');
+  // ── 5. Nine screens, nine distinct proxies AND nine distinct exit IPs ────
+  for (let i = 0; i < 9; i += 1) await pool.selectScreenEgress(i, null);
+  const exitLines = [];
+  for (let i = 0; i < 9; i += 1) {
+    const exitAddress = `127.0.0.${11 + i}`;
+    const proxy = i % 2 === 0
+      ? createSocks5Server({ exitAddress })
+      : createHttpProxyServer({ exitAddress });
+    exitProxies.push(proxy);
+    const port = await listen(proxy);
+    exitLines.push(i % 2 === 0
+      ? `socks5://127.0.0.1:${port}`
+      : `http://127.0.0.1:${port}`);
+  }
+  const addedExits = await pool.addProxies(exitLines.join('\n'), { wait: true });
+  assert.equal(addedExits.added.length, 9);
+  assert.equal(addedExits.skipped.length, 0);
+
+  const attached = [];
+  for (let i = 0; i < 9; i += 1) {
+    const a = await pool.attachScreen(i, { videoKey: `yt:multi-${i}` });
+    assert.equal(a.bridge.running, true, a.bridge.error || `screen ${i + 1} bridge did not start`);
+    assert.equal(a.bridge.port, screenBridgeBase + i);
+    attached.push(a);
+  }
+  const ids = attached.map((a) => a.assignment.id);
+  const exits = attached.map((a) => a.assignment.exitIp);
+  assert.equal(ids.length, 9);
+  assert.equal(new Set(ids).size, 9, `nine screens must use nine distinct proxies: ${ids.join(',')}`);
+  assert.equal(new Set(exits).size, 9, `nine screens must exit from nine distinct IPs: ${exits.join(',')}`);
+  for (let i = 0; i < 9; i += 1) {
+    assert.ok(exits[i], `screen ${i + 1} has no exit IP`);
+    const via = await connectViaBridge(attached[i].bridge.port, '127.0.0.1', targetPort, `/nine-${i}`);
+    assert.equal(via.ip, exits[i], `screen ${i + 1} traffic must exit via its assigned proxy`);
+  }
+
+  // The combined pool holds 10 working exit IPs (the old shared exit plus the
+  // nine new ones); all nine screens stick to distinct assignments.
+  const snapAfterNine = await pool.getSnapshot();
+  assert.equal(snapAfterNine.screens.assigned, 9);
+  assert.equal(new Set(snapAfterNine.entries.filter((e) => e.status === 'ok').map((e) => e.exitIp)).size, 10);
+
+  console.log('proxy pool tests passed: 3 custom entries, WARP chain, 4 Tor circuits, auto-switch, harvest, per-screen bridges + rotation guard, 9 screens -> 9 distinct proxies/exits, persistence');
 } finally {
   if (bridgeStarted) await poolStop();
   globalThis.fetch = realFetch;
@@ -764,6 +822,7 @@ try {
     closeServer(torSocks),
     closeServer(httpProxy),
     closeServer(socks4Server).catch(() => {}),
+    ...exitProxies.map((server) => closeServer(server)),
   ]);
   await fs.rm(poolFile, { force: true });
 }

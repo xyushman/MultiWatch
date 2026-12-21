@@ -254,6 +254,10 @@ The proxy pool and state live on the volume (`/data/proxy-pool.json`,
   video decoding gets close to the limit and the Machine will OOM-restart.
 - **Datacenter IP + headless Chromium** may get a YouTube challenge. That is
   the same constraint as any VPS, not specific to Fly.
+- **One kiosk screen.** The container runs a single headless Chromium loop
+  (`screens=1`) and one shared wall bridge. Per-screen `?screen=N` windows are
+  a local launcher feature; running nine distinct-IP screens on one Fly
+  Machine would need nine kiosk Chromium instances and nine unique proxies.
 - **Volume ownership** is handled: the entrypoint takes ownership of `/data`
   and then drops from root to `node` before starting anything.
 - **Fly Machines are ephemeral otherwise** — no persistent disk outside the

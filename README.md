@@ -61,10 +61,11 @@ Watch several YouTube, Twitch, and Kick streams side by side in one grid.
   connection is forwarded through the local bridge (`127.0.0.1:8899`).
 - **Per-screen proxies.** `-ProxyPool -ScreenWindows -Screens N` opens one
   browser window per screen, each with `?screen=N`, its own bridge port
-  (`8900 + N - 1`) and its own pool proxy. When that window's video changes the
-  server rotates only that screen's proxy (never the shared route or other
-  screens). Same-video reloads and rapid flips are guarded, so watch time and
-  view counts are not spammed by reload loops.
+  (`8900 + N - 1`) and its own pool proxy (the server prefers a different exit
+  IP per screen when the pool has enough unique exits). When that window's
+  video changes the server rotates only that screen's proxy (never the shared
+  route or other screens). Same-video reloads and rapid flips are guarded, so
+  watch time and view counts are not spammed by reload loops.
 - **Layouts.** Auto, Focus, Rows, and Columns. Auto follows the screen count;
   the other presets override it.
 - **Themes.** Dark and light.
@@ -315,6 +316,18 @@ browser profile:
 # or with the video baked into each window URL:
 .\scripts\start-multiwatch.ps1 -ProxyPool -ScreenWindows -Screens 1 -Video 'https://youtu.be/<id>'
 ```
+
+The server assigns each screen a different proxy entry and, when the pool has
+enough unique exits, a different **exit IP** per screen. Harvest and cycle
+prefer verified exit IPs that are not already in the pool and spread tests
+across hosts so one host's ports do not crowd out the batch. The pool still
+needs at least one unique exit IP per screen: free lists often expose many
+ports on one host (all sharing an exit), so for nine distinct-IP screens add
+nine custom proxies with different exits or refresh the pool with
+`POST /api/proxies/cycle {"count":15}` and check `screens.list[].exitIp` in
+`GET /api/proxies` for duplicates. The main wall tab uses one browser profile,
+so all iframes in that tab share the wall bridge; per-screen IPs require one
+`?screen=N` window per screen.
 
 Each window's URL is the app URL plus `screen=N` (and `v=yt:<id>&screens=1`
 when launched with `-Video`), e.g. `http://localhost:8787/?screen=3` or
