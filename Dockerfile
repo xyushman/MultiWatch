@@ -86,6 +86,6 @@ VOLUME ["/data"]
 STOPSIGNAL SIGTERM
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=45s --retries=3 \
-  CMD curl -fsS "http://127.0.0.1:${PORT}/api/health" >/dev/null || exit 1
+  CMD curl -fsS "http://127.0.0.1:${SERVER_PORT:-${PORT:-8787}}/api/health" >/dev/null || exit 1
 
 ENTRYPOINT ["tini", "-s", "--", "/app/deploy/docker-entrypoint.sh"]

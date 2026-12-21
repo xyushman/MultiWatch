@@ -63,6 +63,23 @@ PAT with `read:packages` as the registry login (username `xyushman`).
    pool). On Altare Plus you can give it more.
 9. Create the app and open its `https://<name>.go.altare.global` address.
 
+### Panel-style Docker host (Heliactyl / Pterodactyl console)
+
+If Altare gives you a console with **Start / Restart / Stop** and an address
+like `us-pdx03.altare.global:25878`:
+
+- Installation completing leaves the server **Stopped** — press **Start**.
+- The panel injects `SERVER_PORT` (for example `25878`). The entrypoint and
+  `HEALTHCHECK` listen on `SERVER_PORT` when it is set, falling back to `PORT`
+  (`8787`) on plain Docker/Fly. If you are on an older image, set `PORT` to the
+  allocated port in the panel variables or pull `latest` again.
+- Make sure the data folder is `/data` (the console log should say it copied
+  the image's `/data` into the data folder). That is where the proxy pool,
+  wall state and background config persist.
+- Check the console after Start for `Multiwatch on http://0.0.0.0:<port>` and
+  `[multiwatch:bg] screen 1 browser started`; then open
+  `http://us-pdx03.altare.global:<port>/api/playback`.
+
 ### CLI alternative (image and variables; set Data folder in the console)
 
 ```bash

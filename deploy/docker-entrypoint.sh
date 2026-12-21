@@ -27,6 +27,13 @@ POOL_FILE="${MULTIWATCH_POOL_FILE:-/data/proxy-pool.json}"
 DATA_FILE="${MULTIWATCH_DATA_FILE:-/data/state.json}"
 BACKGROUND_FILE="${MULTIWATCH_BACKGROUND_FILE:-/data/background.json}"
 PROFILE_ROOT="${MW_PROFILE_DIR:-/tmp/multiwatch-kiosk}"
+
+# Panel hosts (Altare / Heliactyl / Pterodactyl) allocate a public port and
+# inject it as SERVER_PORT. The image's default PORT=8787 is only a fallback
+# for plain Docker/Fly, so listen on the allocated port when one is provided.
+if [ -n "${SERVER_PORT:-}" ]; then
+  export PORT="$SERVER_PORT"
+fi
 POOL_DIR="$(dirname "$POOL_FILE")"
 DATA_DIR="$(dirname "$DATA_FILE")"
 BACKGROUND_DIR="$(dirname "$BACKGROUND_FILE")"
