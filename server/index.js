@@ -28,7 +28,15 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { readState, writeState, backend } from './store.js';
 import { handleProxyApi } from './proxy-api.js';
-import { startBridge, stopBridge, flushPool } from './proxy-pool.js';
+import { handlePlaybackApi } from './playback-api.js';
+import { createBackgroundManager } from './background.js';
+import {
+  startBridge,
+  stopBridge,
+  flushPool,
+  getScreenBridgePort,
+  startScreenBridge,
+} from './proxy-pool.js';
 import { createAdminAuth, MIN_ADMIN_TOKEN_LENGTH } from './auth.js';
 
 const PORT = Number(process.env.PORT || 8787);
@@ -55,6 +63,32 @@ if (ADMIN_TOKEN && ADMIN_TOKEN.length < MIN_ADMIN_TOKEN_LENGTH) {
   process.exit(1);
 }
 const auth = createAdminAuth({ token: ADMIN_TOKEN });
+// Server-side background playback: keeps every screen playing (and rotating
+// its proxy on video end) without any client tab or window attached.
+const background = createBackgroundManager({
+  port: PORT,
+  bridgePortFor: (index) => getScreenBridgePort(index),
+  prepareWorker: (index) => startScreenBridge(index),
+  // Keep the shared wall state (/api/state, and therefore /api/cloud) aligned
+  // with what the background workers are actually playing. A browser opening
+  // the app on any device adopts this wall and attaches to the live workers.
+  syncSharedState: async (cfg) => {
+    const id = cfg.video.sourceId;
+    await writeState({
+      source: {
+        type: 'youtube',
+        sourceId: id,
+        subtype: null,
+        rawUrl: `https://www.youtube.com/watch?v=${id}`,
+        label: 'YouTube',
+        color: '#ff0000',
+      },
+      screenCount: cfg.screens,
+      layout: 'auto',
+      mirrorMode: true,
+    });
+  },
+});
 
 const MIME = {
   '.html': 'text/html; charset=utf-8',
@@ -502,6 +536,16 @@ const server = createServer(async (req, res) => {
       return sendJson(res, 404, { error: 'not found' });
     }
 
+    if (pathname === '/api/playback' || pathname.startsWith('/api/playback/')) {
+      if (!authorizeProxyRequest(req, res)) return;
+      if ((req.method === 'POST' || req.method === 'PUT')
+        && hasRequestBody(req)
+        && !isJsonContentType(req)) {
+        return sendJson(res, 415, { error: 'Content-Type must be application/json' });
+      }
+      return await handlePlaybackApi(req, res, url, { manager: background, sendJson, readBody });
+    }
+
     if (pathname === '/api/proxies' || pathname.startsWith('/api/proxies/')) {
       if (!authorizeProxyRequest(req, res)) return;
       if ((req.method === 'POST' || req.method === 'PUT')
@@ -595,6 +639,16 @@ server.listen(PORT, HOST, () => {
   }).catch((error) => {
     console.log(`Proxy bridge not started: ${error?.message || error}`);
   });
+  background.init({ port: PORT }).then((snap) => {
+    if (snap.browser?.disabled) return;
+    if (snap.enabled && snap.configured && snap.browser?.available) {
+      console.log(`Background playback: ${snap.screens} screen(s) on ${snap.video?.sourceId || 'video'} (${snap.browser.name || 'browser'})`);
+    } else if (snap.enabled && snap.configured && !snap.browser?.available) {
+      console.log(`Background playback unavailable: ${snap.error}`);
+    }
+  }).catch((error) => {
+    console.log(`Background playback not started: ${error?.message || error}`);
+  });
 });
 
 let shuttingDown = false;
@@ -626,6 +680,9 @@ async function shutdown(signal, exitCode = 0) {
     fallback.unref?.();
   });
 
+  try {
+    await background.stop();
+  } catch { /* already closed */ }
   try {
     await stopBridge();
   } catch { /* already closed */ }

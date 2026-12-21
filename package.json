@@ -16,6 +16,8 @@
     "test:proxy": "node scripts/test-proxy-pool.mjs",
     "test:screen": "node scripts/test-screen-api.mjs",
     "test:auth": "node scripts/test-auth-api.mjs",
+    "test:background": "node scripts/test-background.mjs",
+    "test:playback": "node scripts/test-playback-api.mjs",
     "wall": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/start-multiwatch.ps1",
     "wall:preview": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/start-multiwatch.ps1 -Url http://localhost:4173",
     "wall:pool": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/start-multiwatch.ps1 -ProxyPool"

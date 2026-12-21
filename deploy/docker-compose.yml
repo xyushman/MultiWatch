@@ -7,7 +7,10 @@
 #   docker compose -f deploy/docker-compose.yml down
 #
 # Open http://127.0.0.1:8787 to watch. Leave MW_VIDEO empty (or set
-# MW_KIOSK=0) to run the web wall only without the headless Chromium loop.
+# MW_KIOSK=0) to run the web wall only without background playback. With a
+# video set, the server runs headless Chromium per screen in the background:
+# closing every browser tab keeps playback and per-screen proxy rotation
+# running, and reopening the wall attaches at the live position.
 # The container healthcheck hits /api/health. Settings -> Proxy pool works
 # directly from the published UI (same-origin); set MULTIWATCH_ADMIN_TOKEN
 # only if you want remote management gated behind an admin sign-in.
@@ -31,9 +34,11 @@ services:
       - "${MW_BIND:-127.0.0.1}:${MW_PORT:-8787}:8787"
     environment:
       MW_VIDEO: "${MW_VIDEO:-}"
+      MW_BACKGROUND_SCREENS: "${MW_BACKGROUND_SCREENS:-1}"
       MW_PROXIES: "${MW_PROXIES:-15}"
       MW_RETRY: "${MW_RETRY:-15}"
       MW_KIOSK: "${MW_KIOSK:-auto}"
+      MULTIWATCH_BACKGROUND_FILE: "/data/background.json"
       MW_NO_SANDBOX: "${MW_NO_SANDBOX:-1}"
       TZ: "${TZ:-UTC}"
       # Optional admin token for Settings -> Proxy pool (16+ chars). Empty

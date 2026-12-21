@@ -18,7 +18,7 @@ Verified against Oracle's Always Free documentation on 2026-12-20:
 - **Outbound transfer:** 10 TB per month included.
 - **Block/boot storage and two AMD micro VMs** are also included.
 - Root access with your own SSH key, systemd, persistent disk — required by
-  `deploy/vps-loop.sh` (server + headless Chromium + persistent proxy pool).
+  `deploy/vps-loop.sh` (server + server-managed headless Chromium workers + persistent proxy pool).
 - Works on ARM64: `deploy/vps-loop.sh` now downloads Chrome for Testing
   `linux-arm64` into `multiwatch/.browser/cft` and installs its runtime
   libraries automatically when no system Chrome is found.
@@ -45,7 +45,7 @@ memory utilization < 20%. A headless Chromium playing video uses well under
 2 OCPUs of CPU and little network, so at 12 GB it can fall below 20% memory.
 At 4 GB the same browser working set is comfortably above 20% memory, so the
 idle condition is not met. 4 GB is also plenty for one headless player + the
-Node server. Keep an eye on `journalctl -u multiwatch-kiosk` after changes.
+Node server. Keep an eye on `journalctl -u multiwatch` after changes.
 
 Capacity for A1 shapes is sometimes exhausted in a region ("out of host
 capacity"). Retry, try another availability domain, or choose a different
@@ -65,7 +65,7 @@ ssh ubuntu@<oracle-public-ip> 'cd /opt/multiwatch && sudo bash deploy/vps-loop.s
 ```
 
 Then follow [altare.md](altare.md) §3 to verify (`systemctl status`,
-`journalctl`, `curl /api/health`, `/api/proxies`). Add this to `~/.ssh/config`
+`journalctl`, `curl /api/health`, `/api/playback`, `/api/proxies`). Add this to `~/.ssh/config`
 so the rest of the runbook applies as written:
 
 ```sshconfig
@@ -223,7 +223,7 @@ Making it actually 24/7 needs two pieces, neither verified without an account:
    free scheduled GitHub Actions job on a public repo (no card) can start it
    every ~3h50m.
 2. **A startup hook inside the Studio** — a script that runs the Node server and
-   the kiosk browser when the Studio starts. Whether a free Studio allows
+   the background Chromium worker when the Studio starts. Whether a free Studio allows
    `apt`, a user-level systemd unit, or a start hook is untested.
 
 Risks: the free tier is aimed at students/hobbyists and they police abuse, so a

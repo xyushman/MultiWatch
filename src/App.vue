@@ -7,7 +7,7 @@
       @openScreens="screensOpen = true"
       @openSettings="settingsOpen = true"
     />
-    <VideoGrid @focus-add="focusUrlInput" />
+    <VideoGrid v-if="wallReady" @focus-add="focusUrlInput" />
     <ScreenSetup
       :open="screensOpen"
       :first-run="firstRun"
@@ -20,6 +20,7 @@
     />
     <ProxyPoolModal :open="proxyPoolOpen" @close="proxyPoolOpen = false" />
     <LoopStatus />
+    <BackgroundStatus />
     <ScreenProxyStatus />
     <ToastNotification />
   </div>
@@ -33,6 +34,7 @@ import ScreenSetup from './components/ScreenSetup.vue';
 import AppSettings from './components/AppSettings.vue';
 import ProxyPoolModal from './components/ProxyPoolModal.vue';
 import LoopStatus from './components/LoopStatus.vue';
+import BackgroundStatus from './components/BackgroundStatus.vue';
 import ScreenProxyStatus from './components/ScreenProxyStatus.vue';
 import ToastNotification from './components/ToastNotification.vue';
 import { useTheme } from './composables/useTheme.js';
@@ -43,6 +45,14 @@ import { useResume } from './composables/useResume.js';
 import { useLoopMode } from './composables/useLoopMode.js';
 import { useCloudSync } from './composables/useCloudSync.js';
 import { useScreenProxy } from './composables/useScreenProxy.js';
+import {
+  initBackgroundSync,
+  useBackgroundSync,
+  adoptBackgroundVideo,
+  syncBackgroundForStore,
+  disableBackgroundPlayback,
+} from './composables/useBackgroundSync.js';
+import { initWorkerReporter } from './composables/useWorkerReporter.js';
 import { useVideosStore } from './stores/videos.js';
 
 const { theme } = useTheme();
@@ -52,7 +62,7 @@ const store = useVideosStore();
 const { init: initKeepAwake } = useKeepAwake();
 const { init: initRotation, epoch: rotationEpoch } = useRotation();
 const { init: initResume } = useResume();
-const { init: initLoop, enabled: loopModeEnabled } = useLoopMode();
+const { init: initLoop, enabled: loopModeEnabled, setEnabled: setLoopEnabled } = useLoopMode();
 const { init: initCloudSync, clearRemote } = useCloudSync();
 const {
   isScreenWindow,
@@ -69,6 +79,37 @@ const headerEl = ref(null);
 const screensOpen = ref(false);
 const settingsOpen = ref(false);
 const proxyPoolOpen = ref(false);
+// The wall stays unmounted until the first background-playback snapshot is
+// known, so a reopened tab builds its iframes once at the live position
+// instead of starting at 0 and then remounting.
+const wallReady = ref(false);
+let appBooted = false;
+let syncingBackground = false;
+
+// When the operator starts loop mode on the wall, hand playback to the
+// server's background workers (video + screens + proxy settings). When loop
+// mode is switched off, stop the workers so they do not keep playing behind
+// the cleared/static wall. Dedicated screen windows and worker pages never
+// drive this; only the main wall owns the background config.
+watch(loopModeEnabled, async (on) => {
+  if (!appBooted || syncingBackground || isScreenWindow.value) return;
+  if (useBackgroundSync().workerParams.worker) return;
+  syncingBackground = true;
+  try {
+    if (on) {
+      const loop = useLoopMode();
+      await syncBackgroundForStore(store, {
+        enabled: true,
+        proxyCount: loop.proxyCount.value,
+        retrySeconds: loop.retrySeconds.value,
+      });
+    } else {
+      await disableBackgroundPlayback();
+    }
+  } finally {
+    syncingBackground = false;
+  }
+});
 
 // Each stream rotation also advances the local proxy pool when its server is
 // running (static deployments have no /api/proxies; that failure stays silent).
@@ -155,20 +196,67 @@ onMounted(async () => {
   // Loop mode (24/7): watch the single video's player for its end event.
   initLoop(store);
 
+  // Background playback: a normal tab loads the server snapshot (bounded wait)
+  // so its panels can open at the workers' current positions; a background
+  // worker page starts its position reporter. Serverless/offline degrades to
+  // the previous purely client-side behaviour.
+  const bg = useBackgroundSync();
+  await initBackgroundSync(store);
+  wallReady.value = true;
+
+  if (bg.workerParams.worker) {
+    initWorkerReporter(store);
+    // The worker page gates its own iframe behind screen N's dedicated proxy
+    // bridge and seeds its video key without rotating on a reload.
+    await initScreenProxy(store);
+    return;
+  }
+
+  // A normal visit (reopened tab, another device, empty localStorage) adopts
+  // the wall the server's background workers are actually playing. An explicit
+  // share link without loop mode stays the wall that link asked for.
+  const explicitWall = loadedFromUrl && !loopModeEnabled.value;
+  let bgAdopted = false;
+  if (bg.enabled.value && !explicitWall) bgAdopted = adoptBackgroundVideo(store);
+
   // Dedicated `?screen=N` window: attach to this screen's proxy bridge, seed
   // its video key (no rotation on reload) and gate the iframe until the proxy
-  // is assigned. A wall window without `?screen=` does nothing here.
+  // is assigned. A wall window without `?screen=` is a no-op here.
   await initScreenProxy(store);
 
   // Share/follow the wall through the server. A share link, a screen window
-  // or a loop-mode player is an explicit one-off view: it must not adopt - or
-  // overwrite - the server's saved wall (otherwise a reload would replace the
-  // single looping video with whatever wall the server still holds).
-  const isolatedView = loadedFromUrl || loopModeEnabled.value || isScreenWindow.value;
+  // or a loop-mode player is an explicit view: it must not adopt - or
+  // overwrite - the server's saved wall. A background-managed visit is owned
+  // by the background config instead, so the stale shared wall must not
+  // replace the workers' wall either.
+  const bgManagedView = bg.enabled.value && !explicitWall;
+  const isolatedView = loadedFromUrl || loopModeEnabled.value || isScreenWindow.value || bgManagedView;
   const adopted = await initCloudSync(store, {
     adopt: !isolatedView,
     push: !isolatedView,
   });
+
+  // Cloud sync may have replaced the local wall; keep mirroring the workers.
+  if (bgManagedView && adoptBackgroundVideo(store)) bgAdopted = true;
+
+  // Loop mode enabled on the wall (saved setting or URL `loop=1`): make the
+  // server's background workers own the same video/screens/proxy settings so
+  // closing this tab does not stop playback and every screen rotates on end.
+  if (loopModeEnabled.value && !isScreenWindow.value) {
+    const loop = useLoopMode();
+    syncingBackground = true;
+    try {
+      await syncBackgroundForStore(store, {
+        enabled: true,
+        proxyCount: loop.proxyCount.value,
+        retrySeconds: loop.retrySeconds.value,
+      });
+    } finally {
+      syncingBackground = false;
+    }
+    if (bg.enabled.value && adoptBackgroundVideo(store)) bgAdopted = true;
+  }
+  appBooted = true;
 
   // Count this wall start once. If something was added during load (which
   // already counted its own run), the total would have changed — don't add a
@@ -178,7 +266,7 @@ onMounted(async () => {
   }
 
   // First visit with nothing saved and nothing adopted: ask for a screen count.
-  if (!isolatedView && !adopted && store.screenCount === null && !store.videos.length) {
+  if (!isolatedView && !adopted && !bgAdopted && store.screenCount === null && !store.videos.length) {
     screensOpen.value = true;
   }
 });
@@ -206,7 +294,15 @@ async function handleClearAll() {
   if (!store.videos.length) return;
   const count = store.videos.length;
   store.clearAll();
-  await clearRemote();
+  // A dedicated screen window or a background worker page is a viewer, not
+  // the owner of the server wall: clearing it never stops background playback
+  // or wipes the shared wall for other tabs.
+  const viewerOnly = isScreenWindow.value || useBackgroundSync().workerParams.worker;
+  if (!viewerOnly) {
+    try { await clearRemote(); } catch { /* offline */ }
+    try { await disableBackgroundPlayback(); } catch { /* no playback API */ }
+    setLoopEnabled(false);
+  }
   info(`Removed ${count} video${count === 1 ? '' : 's'}.`);
 }
 </script>

@@ -2,8 +2,12 @@
 
 Multiwatch loop mode runs on Fly.io as one always-on Machine from the repo's
 `Dockerfile`, with a volume mounted at `/data` and the wall reachable at
-`https://<app>.fly.dev`. The container's own headless Chromium drives the loop,
-so nothing outside has to stay open.
+`https://<app>.fly.dev`. The server manages its own headless Chromium
+background worker(s) (one per screen), so no browser tab or window has to stay
+open: closing every client tab keeps playback and per-screen proxy rotation
+running, and reopening the wall attaches at the live background position.
+With `MW_BACKGROUND_SCREENS=N` the Machine runs N workers, each with its own
+profile and local proxy bridge/exit — size CPU/RAM and proxies accordingly.
 
 ## What it actually costs
 
@@ -59,7 +63,12 @@ from **Settings → Proxy pool**; the server sets an HttpOnly SameSite=Strict
 session cookie, Secure over HTTPS, 12 h) or `Authorization: Bearer <token>`.
 Without the secret the panel opens with no sign-in. To change the token, set
 the secret again; existing sessions are invalidated on restart. The Machine's
-kiosk Chromium is loopback and never needs a token.
+server-managed background Chromium workers are loopback and never need a token.
+
+Background playback state persists on the `/data` volume
+(`/data/background.json`: enabled flag, video, screens, proxy count, retry
+delay, replay epoch and last reported positions). `MW_VIDEO` seeds the video
+on first boot or when the video changes; otherwise the stored config wins.
 
 `fly.toml` in the repo root sets the 2 GB machine, the `/data` mount, the
 health check on `/api/health`, and `min_machines_running = 1` so the Machine
@@ -215,7 +224,13 @@ curl -s https://multiwatch.fly.dev/api/health; echo
 ```
 
 The wall is at `https://<app>.fly.dev/`. The loop status pill (bottom-left)
-should show `Loop waiting for end 15 proxies · 0 cycles`.
+should show `Loop waiting for end 15 proxies · 0 cycles`, and the background
+status pill shows the server worker(s) playing or rotating proxies. Check
+background playback (no browser tab required):
+
+```bash
+curl -s https://multiwatch.fly.dev/api/playback
+```
 
 `/api/proxies*` accepts loopback (the Machine itself) and same-origin remote
 browsers. From your browser at `https://<app>.fly.dev`, open **Settings →
@@ -241,23 +256,45 @@ fly volumes list -a multiwatch
 fly apps destroy multiwatch                             # removes Machine + volume
 ```
 
-The proxy pool and state live on the volume (`/data/proxy-pool.json`,
-`/data/state.json`) and survive restarts and redeploys.
+The proxy pool, wall state and background playback live on the volume
+(`/data/proxy-pool.json`, `/data/state.json`, `/data/background.json`) and
+survive restarts and redeploys.
+
+## Background playback API
+
+The same-origin/CSRF-protected playback endpoints use the same access rules as
+`/api/proxies*` (open to the deployed UI without a token; optional admin token
+gates remote requests):
+
+```bash
+# Current background workers and live positions
+curl -s https://multiwatch.fly.dev/api/playback
+# Change video/enable/screens/proxy count (bumps replay epoch when video or enabled changes)
+curl -s -X POST https://multiwatch.fly.dev/api/playback/config \
+  -H 'Content-Type: application/json' \
+  -d '{"enabled":true,"video":"https://youtu.be/<id>","screens":1,"proxyCount":15,"retrySeconds":15}'
+# Remount worker players from their current position
+curl -s -X POST https://multiwatch.fly.dev/api/playback/replay -H 'Content-Type: application/json' -d '{}'
+```
 
 ## Limits and caveats
 
 - **No authentication.** Anyone with the `*.fly.dev` URL can watch the wall.
   There is no built-in auth; put it behind a Fly private network or a reverse
   proxy with basic auth if that matters.
-- **2 GB is the practical minimum.** A 1 GB `shared-cpu-1x` ($6.70) can work at
-  480p with `--disable-dev-shm-usage`, but Chromium plus the Node server plus
-  video decoding gets close to the limit and the Machine will OOM-restart.
+- **2 GB is the practical minimum for one background screen.** A 1 GB
+  `shared-cpu-1x` ($6.70) can struggle with Chromium + Node + video decoding;
+  the default 2 GB Machine is sized for one server-managed background worker.
+  Each additional `MW_BACKGROUND_SCREENS` worker needs its own Chromium
+  process, profile and CPU/RAM; nine screens need a much larger Machine.
 - **Datacenter IP + headless Chromium** may get a YouTube challenge. That is
   the same constraint as any VPS, not specific to Fly.
-- **One kiosk screen.** The container runs a single headless Chromium loop
-  (`screens=1`) and one shared wall bridge. Per-screen `?screen=N` windows are
-  a local launcher feature; running nine distinct-IP screens on one Fly
-  Machine would need nine kiosk Chromium instances and nine unique proxies.
+- **One background screen by default.** `MW_BACKGROUND_SCREENS=1` runs one
+  server-managed worker (`/api/playback` lists it) with its own bridge; the
+  single shared bridge handles regular browser tabs. Nine distinct-IP screens
+  need `MW_BACKGROUND_SCREENS=9`, nine working proxy entries with different
+  exit IPs (free lists usually cannot supply nine TLS-valid exits at once; add
+  custom proxies in Settings -> Proxy pool), and more CPU/RAM.
 - **Volume ownership** is handled: the entrypoint takes ownership of `/data`
   and then drops from root to `node` before starting anything.
 - **Fly Machines are ephemeral otherwise** — no persistent disk outside the

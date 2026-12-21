@@ -28,9 +28,10 @@
       drag-class="video-panel--dragging"
       @end="onDragEnd"
     >
-      <template #item="{ element }">
+      <template #item="{ element, index }">
         <VideoPanel
           :video="element"
+          :panel-index="index"
           :is-soloed="soloId === element.id"
           :has-solo="soloId !== null"
           :run-count="store.runCountFor(element)"

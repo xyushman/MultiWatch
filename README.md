@@ -231,7 +231,7 @@ locally (`npm run serve` / `npm run wall`) or deployed (Docker / Fly / VPS):
   SameSite=Strict session cookie (Secure over HTTPS, 12-hour expiry). Sign out
   from the panel footer. The token is never stored in the page. Remote API
   clients can instead send `Authorization: Bearer <MULTIWATCH_ADMIN_TOKEN>`;
-  loopback (including the kiosk Chromium) still needs nothing. Failed sign-ins
+  loopback (including the server's background Chromium workers) still needs nothing. Failed sign-ins
   are rate limited (8 per client IP, 80 global, per 5 minutes).
 - **Exposure note:** without a token, anyone who can reach the server can
   manage the proxy pool. That is fine on a private/local deployment; on a
@@ -387,15 +387,19 @@ the same video. It is off by default.
   treats `playerState 0` / `onStateChange(0)` after playback as the end of the
   video. While loop mode is on, the page opts out of shared-wall cloud sync so a
   saved multi-screen wall cannot overwrite the looping player on reload.
-- **The cycle (`POST /api/proxies/cycle`).** The Node server fetches the public
+- **The cycle (`POST /api/proxies/cycle` or per-screen
+  `POST /api/proxies/screen/N/cycle`).** The Node server fetches the public
   Monosans HTTP/SOCKS5 lists (Proxifly elite as fallback), tests candidates
   concurrently through the same wire layer (`HTTPS` exit probe, then `HTTP`),
-  stops as soon as `count` proxies are verified (deadline 45 s), replaces the
-  auto-free entries with those fresh entries (custom entries are never touched),
-  and activates the fastest fresh proxy whose endpoint and exit IP differ from
-  the one that just played. The page then bumps its player epoch; the iframe is
-  fully re-created with a cache-buster and loads the same video through the new
-  route. The video plays from the start.
+  stops as soon as `count` proxies are verified (deadline 45 s). In shared-wall
+  mode the auto-free entries are replaced with those fresh entries (custom
+  entries are never touched) and the fastest fresh proxy whose endpoint and exit
+  IP differ from the one that just played becomes active. In per-screen mode
+  only that screen's assignment moves to a freshly verified proxy with a
+  different exit IP; other screens' entries stay untouched, so each screen
+  rotates its own proxy independently when its own video ends. The page then
+  bumps its player epoch; the iframe is fully re-created with a cache-buster and
+  loads the same video through the new route. The video plays from the start.
 - **Failures.** If no candidate verifies (or the server is unreachable), the
   old exit is kept, the page logs the error, and it retries `loopRetry` seconds
   later with backoff (up to 2 minutes, 4×). It never tight-loops.
@@ -406,13 +410,63 @@ the same video. It is off by default.
   the VPS installer) because the cycle endpoint and `127.0.0.1:8899` bridge live
   there; Vercel/serverless has no proxy pool and loop mode cannot cycle there.
 
+### Background playback (server-managed, survives closed tabs)
+
+Playback is authoritative on the bundled Node server, not in a browser tab.
+When background playback is enabled, the server launches one headless
+Chromium worker per screen:
+
+- Each worker gets its own profile directory and its own local proxy bridge
+  port (`127.0.0.1:8900 + screen - 1`), plays the video via a normal page boot
+  with `?v=yt:<id>&screen=N&bg=1&bgSession=...&loop=1&loopProxies=...&loopRetry=...`,
+  detects the real YouTube `ended` state, cycles that screen's proxy through
+  `POST /api/proxies/screen/N/cycle`, and replays through the new exit.
+- Workers report live position, duration, player state and loop phase to
+  `POST /api/playback/report` every second. The server persists enable/video/
+  screens/proxy settings, replay epoch and last positions in
+  `background.json` (`MULTIWATCH_BACKGROUND_FILE`; `/data/background.json` in
+  Docker/Fly).
+- Closing every client tab or window does not stop playback. A normal tab
+  polls `GET /api/playback`; when the worker is active it adopts the wall's
+  video/screens and mounts its iframe with `start=<worker live position>`.
+  When a worker finishes a proxy cycle the server bumps the replay epoch and
+  open tabs remount at the worker's new live position. Crashed workers are
+  respawned with backoff and resume from the last reported position.
+- **Controls:** the background status pill shows each screen's state
+  (starting/playing/rotating/retrying/ended), live position and proxy result,
+  with a stop button. The loop toggle, video change, screens and proxy count in
+  the UI push to `POST /api/playback/config`; Clear All disables background
+  playback only from an owning wall tab, not from screen/worker viewers.
+- **API:** `GET /api/playback`, `POST /api/playback/config`
+  (`{enabled, video, screens, proxyCount, retrySeconds}`),
+  `POST /api/playback/report` (worker heartbeat; requires the worker's
+  session), `POST /api/playback/replay` (`{screen?}`). Access follows the
+  same rules as `/api/proxies*`: loopback and same-origin remote browsers work
+  without a token when `MULTIWATCH_ADMIN_TOKEN` is unset; cross-site requests
+  are blocked (`403 cross_site_blocked`); when a token is configured, remote
+  calls need a session cookie or `Authorization: Bearer <token>`.
+- **Config bootstrap:** `MW_VIDEO` (or `MW_WATCH_URL`) seeds the video on first
+  boot or when the video differs from the stored config; otherwise the saved
+  `background.json` config stays authoritative (so enabling/disabling in the
+  UI survives restarts). `MW_BACKGROUND_SCREENS` (1–60, default 1),
+  `MW_PROXIES` (1–25) and `MW_RETRY` (5–600 s) provide first-boot defaults.
+  `MW_KIOSK=0` or `MULTIWATCH_BACKGROUND=0` disables background playback on
+  that server. `MULTIWATCH_CHROME` overrides the Chromium executable.
+- **Multi-screen:** set `screens=N` (or `MW_BACKGROUND_SCREENS=N` on first
+  boot). N screens need N workers (more CPU/RAM) and N unique working proxy
+  entries with distinct exit IPs for N distinct exits; free proxy lists may
+  not supply that many TLS-valid YouTube exits at once, so add custom proxies
+  in **Settings → Proxy pool** for stable distinct exits.
+
 ### VPS deployment (altare)
 
-`deploy/vps-loop.sh` installs loop mode as two systemd services on a
-Debian/Ubuntu host. It installs Node 22, Chromium/Chrome and builds the app,
-writes `/etc/multiwatch/multiwatch.env` (bound to `127.0.0.1`), and starts
-`multiwatch.service` (server + bridge) and `multiwatch-kiosk.service` (headless
-Chromium with the loop URL, all traffic through `127.0.0.1:8899`).
+`deploy/vps-loop.sh` installs loop mode on a Debian/Ubuntu host. It installs
+Node 22, Chromium/Chrome and builds the app, writes
+`/etc/multiwatch/multiwatch.env` (bound to `127.0.0.1`, with `MW_VIDEO`,
+`MW_BACKGROUND_SCREENS`, `MW_PROXIES`, `MW_RETRY`,
+`MULTIWATCH_BACKGROUND_FILE`), and starts one `multiwatch.service` (server +
+bridge + server-managed background Chromium worker(s)). Any legacy
+`multiwatch-kiosk.service` is disabled and removed.
 
 ```bash
 sudo bash deploy/vps-loop.sh \
@@ -420,11 +474,12 @@ sudo bash deploy/vps-loop.sh \
   --proxies 15 --retry 15
 ```
 
-Useful flags: `--mode xvfb` (virtual display instead of headless), `--no-sandbox`
+Useful flags: `--screens N` (background workers, default 1), `--no-sandbox`
 (if the kernel blocks Chromium's sandbox), `--proxies`, `--retry`, `--port`,
-`--bridge-port`, `--user`, `--no-apt`, `--uninstall`. Logs:
-`journalctl -u multiwatch -u multiwatch-kiosk -f`. The full step-by-step runbook
-for the `altare` host — sync, install, verify, change video, troubleshooting — is
+`--bridge-port`, `--user`, `--no-apt`, `--uninstall` (`--mode` is accepted as
+a legacy no-op; background workers are always headless). Logs:
+`journalctl -u multiwatch -f`. The full step-by-step runbook for the `altare`
+host — sync, install, verify, change video, troubleshooting — is
 [deploy/altare.md](deploy/altare.md). `deploy/loop-url.mjs` generates the exact
 loop URL locally:
 
@@ -435,9 +490,11 @@ node deploy/loop-url.mjs 'https://youtu.be/<id>' --proxies 15 --retry 15
 ### Docker, Fly.io and Lightning AI
 
 The repo ships a production container image: Node server + local proxy bridge
-+ headless Chromium in one image. The image runs tini as PID 1, starts the
-server and Chromium as the unprivileged `node` user, ships a `HEALTHCHECK`
-against `/api/health`, and persists wall state and the proxy pool in `/data`.
++ server-managed headless Chromium background worker(s) in one image. The image
+runs tini as PID 1, starts the server (which spawns/supervises one Chromium
+worker per screen) as the unprivileged `node` user, ships a `HEALTHCHECK`
+against `/api/health`, and persists wall state, background playback config
+(`/data/background.json`) and the proxy pool in `/data`.
 
 **Compose (recommended):**
 
@@ -452,10 +509,12 @@ curl -s http://127.0.0.1:8787/api/health
 
 ```bash
 docker build -t multiwatch-loop .
-# 24/7 loop mode: headless Chromium plays the video through the local bridge
+# 24/7 background playback: server-managed headless Chromium worker(s)
 docker run -d --name multiwatch --restart unless-stopped \
   -p 127.0.0.1:8787:8787 -v multiwatch-data:/data \
   -e MW_VIDEO='https://youtu.be/<id>' multiwatch-loop
+# Several screens, each with its own profile/bridge/exit:
+#   add -e MW_BACKGROUND_SCREENS=9 (needs 9 distinct working proxies + CPU/RAM)
 # Web wall only (on demand viewing, no headless Chromium)
 docker run -d --name multiwatch --restart unless-stopped \
   -p 127.0.0.1:8787:8787 -v multiwatch-data:/data \
@@ -477,21 +536,24 @@ docker run -d --name multiwatch --restart unless-stopped \
 Compose: leave `MULTIWATCH_ADMIN_TOKEN` empty for direct access, or set it in
 `deploy/.env`. With a token set, open **Settings → Proxy pool**, enter the
 token, and the session cookie is HttpOnly + SameSite=Strict + Secure over
-HTTPS. The server's own kiosk Chromium stays loopback and never needs the
-token. The legacy `MULTIWATCH_TRUST_PRIVATE_PEERS=1` opt-in still works for
+HTTPS. The server's own background Chromium workers are loopback and
+never need the token. The legacy `MULTIWATCH_TRUST_PRIVATE_PEERS=1` opt-in still works for
 host-only Docker but is not required for the deployed UI or with a token; never
 combine it with a publicly exposed port.
 
-`MW_VIDEO` accepts a YouTube URL, `youtu.be` link, or bare ID; with `MW_KIOSK=auto`
-(the default) a non-empty `MW_VIDEO` starts the kiosk Chromium loop, and an empty
-one runs the web server only. `MW_WATCH_URL` overrides the generated loop URL.
-`MW_PROXIES` (default 15) and `MW_RETRY` (default 15) set the cycle. The
-entrypoint takes ownership of a root-mounted volume, drops to `node`, waits for
-`/api/health`, supervises Chromium (restarting it with backoff if it exits), and
-on `docker stop` forwards SIGTERM so state and the pool flush cleanly. Chromium
-needs `MW_NO_SANDBOX=1` (the default) inside Docker; set it to `0` only if you
-add the kernel capabilities/userns needed for Chrome's sandbox. `MW_KIOSK=1`
-forces kiosk mode and fails fast if neither `MW_VIDEO` nor `MW_WATCH_URL` is set.
+`MW_VIDEO` accepts a YouTube URL, `youtu.be` link, or bare ID; it seeds the
+stored background config on first boot or when the video changes. An empty
+`MW_VIDEO` leaves background playback off (web-only mode) until enabled in the
+UI or via `POST /api/playback/config`. `MW_WATCH_URL` is also accepted as a
+video source. `MW_BACKGROUND_SCREENS` (default 1), `MW_PROXIES` (default 15)
+and `MW_RETRY` (default 15) set first-boot defaults. The entrypoint takes
+ownership of a root-mounted volume, drops to `node` and `exec`s the server,
+which owns all Chromium background workers (spawning/restarting them with
+backoff); on `docker stop` SIGTERM stops workers, flushes state/pool and exits
+cleanly. Chromium needs `MW_NO_SANDBOX=1` (the default) inside Docker; set it
+to `0` only if you add the kernel capabilities/userns needed for Chrome's
+sandbox. `MW_KIOSK=0` or `MULTIWATCH_BACKGROUND=0` disables background
+playback on that server.
 
 **Production notes**
 
@@ -511,7 +573,7 @@ forces kiosk mode and fails fast if neither `MW_VIDEO` nor `MW_WATCH_URL` is set
     for an HttpOnly, SameSite=Strict, Secure-over-HTTPS session cookie (12 h)
     or API clients send `Authorization: Bearer <token>`. Failed sign-ins are
     rate limited; without a valid session/token the API returns
-    `401 admin_required`. Loopback and the kiosk Chromium still work with no
+    `401 admin_required`. Loopback and the server's background Chromium workers still work with no
     token.
   - `MULTIWATCH_TRUST_PRIVATE_PEERS=1` remains an optional host-only Docker
     escape hatch (private bridge-gateway peer + loopback `Host`/`Origin`, no
@@ -636,33 +698,40 @@ npm run test:screen  # per-screen proxy API test over a temporary local server
 - `src/composables/useCloudSync.js` - adopts/pushes the shared wall state
 - `src/composables/useRotation.js` - timed player refresh / gateway templates
 - `src/composables/useLoopMode.js` - 24/7 end-of-video detection + proxy cycle + replay
+- `src/composables/useBackgroundSync.js` - /api/playback polling, background wall adoption, live-position resume and replay-epoch remounts
+- `src/composables/useWorkerReporter.js` - background worker page heartbeat (position/player state/loop phase)
 - `src/composables/useProxyPool.js` - client for the local proxy pool API
 - `src/composables/useScreenProxy.js` - `?screen=N` attach/change signaling + watch-time guard
 - `src/components/LoopStatus.vue` - loop mode status pill and event log
+- `src/components/BackgroundStatus.vue` - server background playback status pill/panel + stop
 - `src/components/ScreenProxyStatus.vue` - per-screen proxy pill (screen windows only)
 - `src/components/ProxyPoolModal.vue` - proxy pool settings (pool, WARP, Tor, harvest)
 - `server/store.js` - state storage (Upstash REST or a JSON file)
-- `server/index.js` - static server + `/api/state` + admin-gated `/api/proxies` + bridge
+- `server/index.js` - static server + `/api/state` + admin-gated `/api/proxies` + `/api/playback` + bridge
 - `server/auth.js` - admin token, HttpOnly session cookies, CSRF origin checks, login rate limit
 - `server/proxy-wire.js` - HTTP CONNECT / SOCKS5 / SOCKS4 / TLS chain + exit probe
-- `server/proxy-pool.js` - pool state, verification, harvest, cycle, Tor race, bridge
+- `server/proxy-pool.js` - pool state, verification, harvest, cycle, Tor race, per-screen bridges, background bridge prep
 - `server/proxy-api.js` - `/api/proxies` handlers (guard enforced in `server/index.js`)
+- `server/playback-api.js` - `/api/playback*` handlers (snapshot/config/report/replay)
+- `server/background.js` - server-managed headless Chromium background workers, replay epoch, resume positions, persistence
 - `api/state.js` - the same endpoint as a Vercel serverless function
 - `scripts/start-multiwatch.ps1` - launcher: no throttling, no sleep, proxy, `-ProxyPool`, `-ScreenWindows`
 - `scripts/test-proxy-pool.mjs` - self-contained pool test with local mock proxies
 - `scripts/test-screen-api.mjs` - per-screen proxy API + guard test (temporary local server)
 - `scripts/test-auth-api.mjs` - remote admin auth, CSRF, cookie and rate-limit test
+- `scripts/test-background.mjs` - background manager unit test (fake browser/processes)
+- `scripts/test-playback-api.mjs` - `/api/playback*` HTTP test (auth/CSRF/validation/persistence)
 - `deploy/loop-url.mjs` - builds the loop-mode launch URL from a YouTube URL/ID
-- `deploy/run-kiosk.sh` - headless/Xvfb Chromium launcher through the bridge
-- `deploy/vps-loop.sh` - VPS installer: Node/Chromium, build, env, systemd units
-- `deploy/systemd/` - `multiwatch.service` and `multiwatch-kiosk.service` templates
+- `deploy/run-kiosk.sh` - legacy external headless/Xvfb Chromium launcher (not installed by the new loop installer)
+- `deploy/vps-loop.sh` - VPS installer: Node/Chromium, build, env, systemd server unit
+- `deploy/systemd/` - `multiwatch.service` (and legacy `multiwatch-kiosk.service`) templates
 - `deploy/altare.md` - VPS runbook (sync, install, verify, operate, troubleshoot)
 - `deploy/oracle-free.md` - Oracle Always Free: signup, shape, keep-it-free rules, idle guard
 - `deploy/lightning.md` - Lightning AI Studio: Docker build/save/reload across 4-hour restarts
 - `deploy/fly.md` - Fly.io costs, deploy, verify and caveats
 - `deploy/free-host.md` - free-host recommendation and what does not fit
 - `deploy/free-hosts-catalog.md` - every free host class, checked and ranked
-- `deploy/docker-entrypoint.sh` - container entrypoint (volume ownership, server, Chromium supervision)
+- `deploy/docker-entrypoint.sh` - container entrypoint (volume ownership, drop to node, exec server)
 - `deploy/docker-compose.yml` - Compose service with a named data volume
 - `deploy/lightning/` - `on_start.sh` Studio hook and `start-wall.sh` image manager
 - `Dockerfile` / `.dockerignore` / `fly.toml` - container image and Fly.io app config

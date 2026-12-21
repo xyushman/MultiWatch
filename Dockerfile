@@ -1,24 +1,31 @@
 # syntax=docker/dockerfile:1
 #
-# Multiwatch production image: Node server + local proxy bridge + headless
-# Chromium for 24/7 loop mode, or web-only mode without a video.
+# Multiwatch production image: Node server + local proxy bridge + server-managed
+# headless Chromium workers for 24/7 background playback, or web-only mode
+# without a video.
 #
 # Build:
 #   docker build -t multiwatch:latest .
 #
-# Loop mode (kiosk Chromium runs the video through the local bridge):
+# Loop mode (server-managed headless Chromium per screen; closing every
+# browser tab does not stop playback, reopening the wall attaches to the live
+# background position, and each screen rotates its own proxy when its video
+# ends):
 #   docker run -d --name multiwatch --restart unless-stopped \
 #     -p 8787:8787 -v multiwatch-data:/data \
 #     -e MW_VIDEO='https://youtu.be/<id>' multiwatch:latest
+#
+# Several screens, each with its own browser profile + proxy bridge/exit:
+#   -e MW_VIDEO='https://youtu.be/<id>' -e MW_BACKGROUND_SCREENS=9
 #
 # Web wall only (no headless browser):
 #   docker run -d --name multiwatch --restart unless-stopped \
 #     -p 8787:8787 -v multiwatch-data:/data multiwatch:latest
 #
-# The image ships tini as PID 1, runs the server and Chromium as the
+# The image ships tini as PID 1, runs the server and Chromium workers as the
 # unprivileged `node` user (the entrypoint only uses root to fix ownership of
 # a mounted /data volume), exposes GET /api/health for healthchecks, and
-# persists state + the proxy pool in /data.
+# persists state, background playback config and the proxy pool in /data.
 
 FROM node:22-bookworm-slim AS build
 
@@ -40,6 +47,8 @@ ENV DEBIAN_FRONTEND=noninteractive \
     MULTIWATCH_BRIDGE_PORT=8899 \
     MULTIWATCH_POOL_FILE=/data/proxy-pool.json \
     MULTIWATCH_DATA_FILE=/data/state.json \
+    MULTIWATCH_BACKGROUND_FILE=/data/background.json \
+    MW_BACKGROUND_SCREENS=1 \
     MW_PROXIES=15 \
     MW_RETRY=15 \
     MW_NO_SANDBOX=1 \

@@ -1,7 +1,9 @@
 # Fly.io deployment for Multiwatch loop mode.
 #
 # This file matches the existing `multiwatch` app in `iad` (Ashburn):
-# one always-on Machine, one 1 GB `mwdata` volume mounted at /data.
+# one always-on Machine, one 1 GB `mwdata` volume mounted at /data, and the
+# server-managed background Chromium worker (MW_BACKGROUND_SCREENS=1) that
+# keeps playing / rotating proxies with no browser tab attached.
 #
 # First deploy:
 #   fly volumes create mwdata -a multiwatch --region iad --size 1 --yes
@@ -31,6 +33,8 @@ primary_region = "iad"
   MULTIWATCH_BRIDGE_PORT = "8899"
   MULTIWATCH_POOL_FILE = "/data/proxy-pool.json"
   MULTIWATCH_DATA_FILE = "/data/state.json"
+  MULTIWATCH_BACKGROUND_FILE = "/data/background.json"
+  MW_BACKGROUND_SCREENS = "1"
   MW_PROXIES = "15"
   MW_RETRY = "15"
   MW_NO_SANDBOX = "1"

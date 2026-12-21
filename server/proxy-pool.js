@@ -1148,19 +1148,8 @@ async function gatherCycleResults({ count, deadlineAt }) {
 function commitCycle(results, { assignActive = true } = {}) {
   const oldFree = state.entries.filter((e) => e.origin === 'free');
   const custom = state.entries.filter((e) => e.origin !== 'free');
-  // Never evict custom entries: if the pool is near the entry cap, cycle as
-  // many fresh verified proxies as fit and leave the custom set untouched.
-  const room = MAX_ENTRIES - custom.length;
-  const freshResults = results.slice(0, Math.max(0, room));
-  if (!freshResults.length) return null;
-
-  const previousId = state.settings.activeId;
-  const previousEntry = state.entries.find((e) => e.id === previousId) || null;
-  const previousKey = previousEntry ? entryKey(previousEntry) : null;
-  const previousExitIp = previousEntry?.exitIp || null;
   const now = Date.now();
-
-  const freshEntries = freshResults.map(({ candidate, result, geo }) => ({
+  const makeFreshEntry = ({ candidate, result, geo }) => ({
     id: newId('free'),
     origin: 'free',
     protocol: result.protocol,
@@ -1180,7 +1169,52 @@ function commitCycle(results, { assignActive = true } = {}) {
     checkedAt: now,
     addedAt: now,
     failCount: 0,
-  }));
+  });
+
+  if (!assignActive) {
+    // Per-screen cycle: keep existing pool entries (other screens' proxies must
+    // stay stable so only the ending screen rotates). Append the freshly
+    // verified proxies and prune unassigned spares if the pool is near cap.
+    const assignedIds = new Set(
+      Object.values(state.screens).filter((id) => typeof id === 'string' && id !== 'direct' && id !== 'tor'),
+    );
+    const keptFree = oldFree.filter((e) => assignedIds.has(e.id));
+    const spareOld = oldFree
+      .filter((e) => !assignedIds.has(e.id) && isUsable(e))
+      .sort((a, b) => scoreEntry(b) - scoreEntry(a));
+    const room = MAX_ENTRIES - custom.length - keptFree.length;
+    const freshResults = results.slice(0, Math.max(0, room));
+    if (!freshResults.length) return null;
+    const freshEntries = freshResults.map(makeFreshEntry);
+    const spareRoom = Math.max(0, MAX_ENTRIES - custom.length - keptFree.length - freshEntries.length);
+    const spare = spareOld.slice(0, spareRoom);
+    state.entries = [...custom, ...keptFree, ...spare, ...freshEntries];
+    saveSoon();
+    return {
+      previousId: state.settings.activeId,
+      previousExitIp: null,
+      verified: freshEntries.length,
+      activeId: state.settings.activeId || null,
+      activeTitle: '',
+      exitIp: null,
+      exitPlace: null,
+      latencyMs: null,
+      replaced: 0,
+      freshIds: freshEntries.map((e) => e.id),
+    };
+  }
+
+  // Never evict custom entries: if the pool is near the entry cap, cycle as
+  // many fresh verified proxies as fit and leave the custom set untouched.
+  const room = MAX_ENTRIES - custom.length;
+  const freshResults = results.slice(0, Math.max(0, room));
+  if (!freshResults.length) return null;
+
+  const previousId = state.settings.activeId;
+  const previousEntry = state.entries.find((e) => e.id === previousId) || null;
+  const previousKey = previousEntry ? entryKey(previousEntry) : null;
+  const previousExitIp = previousEntry?.exitIp || null;
+  const freshEntries = freshResults.map(makeFreshEntry);
 
   // Prefer the fastest new route that is not the endpoint or exit we just used.
   const ordered = [...freshEntries].sort((a, b) => (
@@ -1215,6 +1249,7 @@ function commitCycle(results, { assignActive = true } = {}) {
     chosenId: chosen.id,
     chosenExitIp: chosen.exitIp || null,
     chosenPlace: chosen.exitCity || chosen.exitCountry || null,
+    freshIds: freshEntries.map((e) => e.id),
   };
 }
 
@@ -1296,8 +1331,39 @@ function runSharedCycle(options, commitOptions) {
   return cyclePromise;
 }
 
-export function cycleProxies(options = {}) {
-  return runSharedCycle(options, { assignActive: true });
+export async function cycleProxies(options = {}) {
+  const result = await runSharedCycle(options, { assignActive: true });
+  if (result?.ok) return result;
+
+  // Free-list verification can fail while the pool already holds usable custom
+  // (or still-fresh) proxies. A 24/7 end-of-video cycle must still move the
+  // shared route to a different proxy rather than stall forever.
+  const beforeId = state.settings.activeId;
+  if (beforeId === 'direct' || beforeId === 'tor') return result;
+  const beforeEntry = state.entries.find((e) => e.id === beforeId) || null;
+  const usable = state.entries.filter(isUsable);
+  if (!usable.some((e) => e.id !== beforeId)) return result;
+
+  const snap = await rotateEgress('cycle-fallback');
+  const activeId = state.settings.activeId;
+  if (!activeId || activeId === beforeId || !snap) return result;
+  const entry = state.entries.find((e) => e.id === activeId) || null;
+  if (!entry) return result;
+  const previousExitIp = beforeEntry?.exitIp || null;
+  return {
+    ...result,
+    ok: true,
+    verified: 0,
+    activeId: entry.id,
+    activeTitle: `${entry.origin === 'free' ? 'Free' : 'Custom'} ${protocolLabel(entry.protocol)}`,
+    active: describeActive(),
+    exitIp: entry.exitIp || null,
+    exitPlace: entry.exitCity || entry.exitCountry || null,
+    previousExitIp,
+    exitChanged: Boolean(entry.exitIp && entry.exitIp !== previousExitIp),
+    fallback: 'existing-pool',
+    error: null,
+  };
 }
 
 /**
@@ -1320,26 +1386,84 @@ async function doCycleScreenEgress(screen, count = CYCLE_RESULTS_DEFAULT) {
   const excludeExitIp = before.entry?.exitIp || null;
   const cycle = await runSharedCycle({ count }, { assignActive: false });
   const fresh = Boolean(cycle && cycle.ok && cycle.verified > 0);
+  const elapsedBefore = Date.now();
   // Fresh proxies (if any) were committed above; rotate over what is usable.
-  const picked = rotateScreen(screen, {
-    reason: fresh ? 'video-change' : 'video-change-partial',
-    excludeExitIp,
+  // The pick/assign step is locked so concurrent screen ends cannot both
+  // read the same "other screens" set and land on the same exit.
+  const picked = await withScreenAllocLock(() => {
+    const freshIds = Array.isArray(cycle?.freshIds) ? cycle.freshIds : [];
+    if (fresh && freshIds.length) {
+      // Pick from the freshly verified batch, preferring a different exit IP
+      // from the one this screen just used. Other screens' entries were kept
+      // in the pool by commitCycle so they are untouched by this rotation.
+      const next = pickScreenEntry(screen, {
+        excludeIds: [before.id],
+        excludeExitIp,
+        onlyIds: freshIds,
+      });
+      if (next) {
+        setScreenAssignment(screen, next.id, 'video-change');
+        return {
+          screen: screen + 1,
+          changed: next.id !== before.id,
+          exitChanged: (next.exitIp || null) !== excludeExitIp,
+          reason: 'video-change',
+          from: { id: before.id ?? null, exitIp: excludeExitIp },
+          to: {
+            id: next.id,
+            exitIp: next.exitIp || null,
+            exitPlace: next.exitCity || next.exitCountry || null,
+          },
+          entry: next,
+          entryCard: entryCard(next),
+        };
+      }
+    }
+    // Fresh verification yielded nothing usable with a different exit (or no
+    // fresh batch at all): rotate over whatever usable entries remain.
+    return rotateScreen(screen, {
+      reason: fresh ? 'video-change-partial' : 'video-change',
+      excludeExitIp,
+    });
   });
-  if (fresh && picked?.changed) picked.exitChanged = picked.entry?.exitIp !== excludeExitIp;
   const pickedEntry = picked?.entry || null;
+  // A cycle is only successful when this screen really moved to a usable proxy
+  // (fresh if verification succeeded, otherwise an existing pool entry). A
+  // pinned direct/Tor route or an empty/single-entry pool stays failed so the
+  // loop retries instead of remounting the same route forever.
+  const rotated = Boolean(pickedEntry && picked?.changed && picked?.reason !== 'fixed-route');
+  const freshUsed = Boolean(fresh && rotated);
   const activeTitle = pickedEntry
     ? `Screen ${screen + 1}: ${pickedEntry.origin === 'free' ? 'Free' : 'Custom'} ${protocolLabel(pickedEntry.protocol)}`
     : (picked?.reason === 'fixed-route'
       ? `Screen ${screen + 1}: ${before.id === 'tor' ? 'Tor' : 'Direct'}`
       : 'Direct (no proxy)');
+  const failure = !rotated
+    ? (picked?.reason === 'fixed-route'
+      ? `Screen ${screen + 1} is pinned to ${before.id === 'tor' ? 'Tor' : 'Direct'}; choose a pool proxy to rotate it.`
+      : picked?.reason === 'no-alternative'
+        ? 'No alternative usable proxy in the pool.'
+        : (cycle?.error || 'No working proxy available.'))
+    : null;
   return {
     ...(cycle || { ok: false }),
+    ok: rotated,
+    requested: cycle?.requested ?? count,
+    verified: freshUsed ? (Number(cycle?.verified) || 0) : 0,
+    uniqueExits: freshUsed ? (cycle?.uniqueExits ?? null) : null,
+    tested: cycle?.tested ?? 0,
+    elapsedMs: Math.max(Number(cycle?.elapsedMs) || 0, Date.now() - elapsedBefore),
+    error: failure,
+    fallback: rotated && !freshUsed ? 'existing-pool' : null,
+    rotated,
     // Per-screen callers read these as "the route this screen now uses".
     activeId: pickedEntry?.id || before.id || null,
     activeTitle,
     exitIp: pickedEntry?.exitIp || null,
     exitPlace: pickedEntry?.exitCity || pickedEntry?.exitCountry || null,
     latencyMs: pickedEntry?.latencyMs ?? null,
+    previousExitIp: excludeExitIp,
+    exitChanged: Boolean(pickedEntry && pickedEntry.exitIp && pickedEntry.exitIp !== excludeExitIp),
     screen: screen + 1,
     screenActive: picked,
     screens: screensSummary(),
@@ -1513,10 +1637,33 @@ function screenBridgePort(index) {
   return SCREEN_BRIDGE_BASE + index;
 }
 
-function screenEntryCandidates(excludeIds = []) {
+/** Public bridge port for a 0-based screen index (SHARED with background.js). */
+export function getScreenBridgePort(index) {
+  return screenBridgePort(index);
+}
+
+/**
+ * Start a screen's private bridge now. Background Chromium workers are
+ * launched with --proxy-server pointing at this port, so it must be
+ * listening before the browser opens its first page; otherwise Chromium
+ * shows ERR_PROXY_CONNECTION_FAILED and the worker page never runs.
+ */
+export async function startScreenBridge(index) {
+  const screen = normalizeScreenIndex(index);
+  if (screen === null) throw new Error(`screen index must be 0..${MAX_SCREENS - 1}`);
+  await initPool();
+  const status = await ensureScreenBridge(screen);
+  if (!status.running) {
+    throw new Error(status.error || `screen ${screen + 1} proxy bridge failed to start on port ${status.port}`);
+  }
+  return status;
+}
+
+function screenEntryCandidates(excludeIds = [], onlyIds = null) {
   const skip = new Set(excludeIds.filter(Boolean));
+  const allow = Array.isArray(onlyIds) && onlyIds.length ? new Set(onlyIds) : null;
   return state.entries
-    .filter((e) => !skip.has(e.id) && isUsable(e))
+    .filter((e) => !skip.has(e.id) && isUsable(e) && (!allow || allow.has(e.id)))
     .sort((a, b) => scoreEntry(b) - scoreEntry(a));
 }
 
@@ -1525,8 +1672,8 @@ function screenEntryCandidates(excludeIds = []) {
  * uses. Within the same tier, spread exits (skip the screen's own last exit)
  * and then walk the ranked list by `cursor` so repeated rotations move on.
  */
-function pickScreenEntry(index, { excludeIds = [], excludeExitIp = null } = {}) {
-  const candidates = screenEntryCandidates(excludeIds);
+function pickScreenEntry(index, { excludeIds = [], excludeExitIp = null, onlyIds = null } = {}) {
+  const candidates = screenEntryCandidates(excludeIds, onlyIds);
   if (!candidates.length) return null;
   const usedByOthers = new Set();
   const exitsByOthers = new Set();
@@ -1697,7 +1844,7 @@ function screenNeedsRotation(index, excludeExitIp = null) {
 }
 
 /** Move one screen to a different usable proxy. Never touches other screens. */
-function rotateScreen(index, { reason = 'manual', excludeExitIp = null, excludeIds = [] } = {}) {
+function rotateScreen(index, { reason = 'manual', excludeExitIp = null, excludeIds = [], onlyIds = null } = {}) {
   const before = screenAssignmentInfo(index);
   const beforeExit = before.entry?.exitIp || null;
   if (before.kind === 'direct' || before.kind === 'tor') {
@@ -1705,7 +1852,7 @@ function rotateScreen(index, { reason = 'manual', excludeExitIp = null, excludeI
     return {
       screen: index + 1, changed: false, reason: 'fixed-route',
       from: { id: before.id, exitIp: null }, to: { id: before.id, exitIp: null },
-      entry: before.entry,
+      entry: null, pinned: before.id,
     };
   }
   // Prefer an entry whose endpoint and exit differ from the current one.
@@ -1713,9 +1860,9 @@ function rotateScreen(index, { reason = 'manual', excludeExitIp = null, excludeI
   let next = null;
   let skipExit = excludeExitIp ?? beforeExit;
   if (skipExit) {
-    next = pickScreenEntry(index, { excludeIds: exclude, excludeExitIp: skipExit });
+    next = pickScreenEntry(index, { excludeIds: exclude, excludeExitIp: skipExit, onlyIds });
   }
-  if (!next) next = pickScreenEntry(index, { excludeIds: exclude });
+  if (!next) next = pickScreenEntry(index, { excludeIds: exclude, onlyIds });
   if (!next) {
     // Only the current entry is usable: keep it rather than going direct.
     if (before.entry && isUsable(before.entry)) {
@@ -1768,7 +1915,7 @@ export async function rotateScreenEgress(index, { reason = 'video-change', exclu
   if (screen === null) throw new Error(`screen index must be 0..${MAX_SCREENS - 1}`);
   await initPool();
   return runScreenOp(screen, async () => {
-    const picked = rotateScreen(screen, { reason, excludeExitIp });
+    const picked = await withScreenAllocLock(() => rotateScreen(screen, { reason, excludeExitIp }));
     return {
       screen: screen + 1,
       skipped: picked.reason === 'fixed-route',
@@ -1791,6 +1938,17 @@ function runScreenOp(index, task) {
     if (screenOpChains.get(key) === tail) screenOpChains.delete(key);
   });
   screenOpChains.set(key, tail);
+  return run;
+}
+
+// Screen assignment is global state: two screens attaching or rotating at the
+// same moment must not pick the same entry/exit. Every read-modify-write of
+// state.screens goes through this short lock (proxy probes and cycles do NOT
+// hold it).
+let screenAllocLock = Promise.resolve();
+function withScreenAllocLock(task) {
+  const run = screenAllocLock.catch(() => {}).then(task);
+  screenAllocLock = run.catch(() => {});
   return run;
 }
 
@@ -1817,12 +1975,14 @@ export async function attachScreen(index, { videoKey = null } = {}) {
     // the client's normal change signal performs the rotation.
     if (key && !signal.videoKey) signal.videoKey = key;
     const pendingChange = Boolean(key && signal.videoKey && key !== signal.videoKey);
-    if (!state.screens[String(screen)]) {
-      const next = pickScreenEntry(screen);
-      if (next) setScreenAssignment(screen, next.id, 'attach');
-      else if (state.settings.autoHarvest) maybeAutoHarvest('empty');
-    }
-    saveSoon();
+    await withScreenAllocLock(() => {
+      if (!state.screens[String(screen)]) {
+        const next = pickScreenEntry(screen);
+        if (next) setScreenAssignment(screen, next.id, 'attach');
+        else if (state.settings.autoHarvest) maybeAutoHarvest('empty');
+      }
+      saveSoon();
+    });
     return {
       screen: screen + 1,
       index: screen,
@@ -1900,7 +2060,7 @@ export async function signalScreenVideoChange(index, { videoKey, mode = 'rotate'
         entry: picked.entryCard || null,
       };
     } else {
-      const picked = rotateScreen(screen, { reason: 'video-change' });
+      const picked = await withScreenAllocLock(() => rotateScreen(screen, { reason: 'video-change' }));
       result = {
         changed: Boolean(picked.changed),
         exitChanged: Boolean(picked.exitChanged),
@@ -1943,6 +2103,31 @@ export async function selectScreenEgress(index, id) {
     saveSoon();
     return getSnapshot();
   });
+}
+
+/**
+ * Lightweight view of one screen's current route (no warp/Tor detection, no
+ * harvest) for the background playback engine's state API.
+ */
+export async function getScreenEgress(index) {
+  const screen = normalizeScreenIndex(index);
+  if (screen === null) throw new Error(`screen index must be 0..${MAX_SCREENS - 1}`);
+  await initPool();
+  const card = screenAssignmentCard(screenAssignmentInfo(screen));
+  return {
+    ...card,
+    title: card.entry?.title || (card.kind === 'direct' ? 'Direct (no proxy)' : card.kind === 'tor' ? 'Tor' : null),
+    protocol: card.entry?.protocolLabel || null,
+    activeId: card.id || null,
+  };
+}
+
+/** Usable distinct pool exits, used by the background engine's preflight. */
+export async function getPoolCapacity() {
+  await initPool();
+  const usable = state.entries.filter(isUsable);
+  const exits = new Set(usable.map((e) => e.exitIp).filter(Boolean));
+  return { usable: usable.length, uniqueExits: exits.size };
 }
 
 // ── Snapshot ───────────────────────────────────────────────────────────────

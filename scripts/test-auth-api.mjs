@@ -190,6 +190,9 @@ try {
   res = await rawRequest({ path: '/api/proxies', headers: { Host: PUBLIC_HOST, 'X-Forwarded-Proto': 'https' } });
   assert.equal(res.status, 401, res.text);
   assert.equal(res.json.code, 'admin_required');
+  res = await rawRequest({ path: '/api/playback', headers: { Host: PUBLIC_HOST, 'X-Forwarded-Proto': 'https' } });
+  assert.equal(res.status, 401, res.text);
+  assert.equal(res.json.code, 'admin_required');
   res = await rawRequest({
     method: 'POST',
     path: '/api/proxies/rotate',
@@ -309,6 +312,12 @@ try {
     headers: { Host: PUBLIC_HOST, Authorization: `Bearer ${TOKEN}` },
   });
   assert.equal(res.status, 200, res.text);
+  res = await rawRequest({
+    path: '/api/playback',
+    headers: { Host: PUBLIC_HOST, Authorization: `Bearer ${TOKEN}` },
+  });
+  assert.equal(res.status, 200, res.text);
+  assert.equal(typeof res.json.enabled, 'boolean');
   res = await rawRequest({
     path: '/api/proxies',
     headers: {

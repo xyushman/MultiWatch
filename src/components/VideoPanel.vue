@@ -30,8 +30,8 @@
     </div>
 
     <!-- Iframe (held back while this screen's proxy is being assigned/rotated) -->
-    <div v-if="embedUrl && proxyWaiting" class="video-panel__embed video-panel__embed--proxy" role="status" aria-live="polite">
-      <span>{{ proxyWaitingLabel }}</span>
+    <div v-if="embedUrl && (proxyWaiting || playbackWaiting)" class="video-panel__embed video-panel__embed--proxy" role="status" aria-live="polite">
+      <span>{{ proxyWaiting ? proxyWaitingLabel : 'Syncing background playback' }}</span>
     </div>
     <div v-else-if="embedUrl" class="video-panel__embed">
       <iframe
@@ -117,6 +117,12 @@ import { useRotation } from '../composables/useRotation.js';
 import { useResume } from '../composables/useResume.js';
 import { useLoopMode } from '../composables/useLoopMode.js';
 import { useScreenProxy, videoKeyFor } from '../composables/useScreenProxy.js';
+import {
+  isManagedBackgroundView,
+  isBackgroundViewWaiting,
+  backgroundStartAt,
+  backgroundEpochFor,
+} from '../composables/useBackgroundSync.js';
 
 const props = defineProps({
   video:   { type: Object, required: true },
@@ -125,6 +131,8 @@ const props = defineProps({
   runCount:{ type: Number, default: 0 },
   width:   { type: String,  default: null },
   height:  { type: String,  default: null },
+  // 0-based position on the wall; maps this panel to background screen N+1.
+  panelIndex: { type: Number, default: 0 },
 });
 
 defineEmits(['remove', 'solo']);
@@ -137,6 +145,13 @@ const { isScreenWindow, gateReady, activeKey, singleVideo, status: proxyStatus }
 
 const reloadKey = ref(0);
 const iframeEl = ref(null);
+
+// Server-side background playback: this panel is a live mirror of the
+// background worker for its screen. The iframe opens at the worker's current
+// position and is remounted (at the new position) when the worker replays
+// after rotating its proxy. Closing the tab never touches the worker.
+const managedView = computed(() => isManagedBackgroundView(props.panelIndex, props.video));
+const playbackWaiting = computed(() => isBackgroundViewWaiting(props.panelIndex, props.video));
 
 // Dedicated screen windows (`?screen=N`) wait for their proxy before mounting
 // the iframe: attach on page open, and on a video change let the server rotate
@@ -212,25 +227,61 @@ onUnmounted(() => {
 // Rotation changes the URL (proxy + cache-buster) *and* the key, so the player
 // is fully re-created instead of just navigating. Loop mode also bumps its own
 // epoch after every proxy switch so replay always starts a fresh player.
-const iframeKey = computed(
-  () => `${props.video.id}:${reloadKey.value}:${epoch.value}:${loopEpoch.value}:${loopEnabled.value ? 'loop' : 'native'}`
-);
+// A background mirror remounts when the server reports a new worker replay
+// epoch (and when it first becomes managed).
+const iframeKey = computed(() => {
+  const bgEpoch = managedView.value
+    ? backgroundEpochFor(props.panelIndex, props.video)
+    : null;
+  return [
+    props.video.id,
+    reloadKey.value,
+    epoch.value,
+    loopEpoch.value,
+    loopEnabled.value ? 'loop' : 'native',
+    managedView.value ? `bg:${bgEpoch}` : 'view',
+  ].join(':');
+});
 
-const embedUrl = computed(() => {
+// Built only when the iframe key changes (and once on mount). Keeping this out
+// of a computed is deliberate: the background position updates every poll,
+// and a reactive src would navigate the iframe every couple of seconds.
+const embedUrl = ref('');
+
+function buildPlayerUrl() {
+  const startAt = backgroundStartAt(props.panelIndex, props.video, {
+    workerFirst: loopEpoch.value === 0,
+  });
   let url = rotateUrl(buildEmbedUrl(props.video));
-  if (loopEnabled.value) {
+  if (loopEnabled.value || managedView.value) {
     try {
-      // Disable native YouTube looping: loop mode needs the real `ended` event
-      // to fetch a fresh proxy and replay through it.
+      // Disable native YouTube looping: loop mode (worker or server-managed)
+      // needs the real `ended` event to rotate the proxy and replay.
       const parsed = new URL(url, window.location.href);
       parsed.searchParams.delete('loop');
       parsed.searchParams.delete('playlist');
-      parsed.searchParams.set('_loop', String(loopEpoch.value));
+      parsed.searchParams.set(
+        '_loop',
+        managedView.value ? `bg-${backgroundEpochFor(props.panelIndex, props.video)}` : String(loopEpoch.value),
+      );
+      if (startAt > 0) parsed.searchParams.set('start', String(startAt));
+      url = parsed.toString();
+    } catch { /* keep the URL as-is */ }
+  } else if (startAt > 0) {
+    try {
+      const parsed = new URL(url, window.location.href);
+      parsed.searchParams.set('start', String(startAt));
       url = parsed.toString();
     } catch { /* keep the URL as-is */ }
   }
   return url;
-});
+}
+
+watch(
+  iframeKey,
+  () => { embedUrl.value = buildPlayerUrl(); },
+  { immediate: true },
+);
 
 const panelStyle = computed(() => {
   const s = {};

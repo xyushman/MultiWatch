@@ -5,9 +5,10 @@ Always Free Ampere A1) and why other free hosts do not fit. Step-by-step
 signup-to-running guide for Oracle: [oracle-free.md](oracle-free.md).
 
 Target: a Debian/Ubuntu VPS with systemd and root SSH. The server listens on
-`127.0.0.1` only; the kiosk browser runs headless and reaches the internet
-through the local proxy bridge (`127.0.0.1:8899`). No inbound firewall port
-needs to be opened.
+`127.0.0.1` only; server-managed headless Chromium background worker(s) reach
+YouTube through per-screen local proxy bridges (`127.0.0.1:8900 + screen - 1`)
+and the shared bridge (`127.0.0.1:8899`). No inbound firewall port needs to be
+opened. Closing every browser tab does not stop playback.
 
 ## 1. Ship the app to altare
 
@@ -65,15 +66,20 @@ What the installer does:
    installs packages.
 3. Runs `npm ci` and `npm run build`.
 4. Writes `/etc/multiwatch/multiwatch.env`:
-   - `PORT=8787`, `HOST=127.0.0.1`, `MULTIWATCH_BRIDGE_PORT=8899`
-   - `WATCH_URL=http://127.0.0.1:8787/?v=yt:<id>&screens=1&mirror=0&loop=1&loopProxies=15&loopRetry=15`
+   - `PORT=8787`, `HOST=127.0.0.1`, `MULTIWATCH_BRIDGE_PORT=8899`,
+     `MULTIWATCH_SCREEN_BRIDGE_BASE=8900`
+   - `MW_VIDEO=yt:<id>` (seeds background playback; `MW_BACKGROUND_SCREENS=1`,
+     `MW_PROXIES=15`, `MW_RETRY=15`)
    - `MULTIWATCH_POOL_FILE=/opt/multiwatch/data/proxy-pool.json`
-   - `MULTIWATCH_KIOSK_PROFILE=/opt/multiwatch/data/chromium-profile`
-5. Installs and starts two systemd units:
-   - `multiwatch.service` — Node server, static build, `/api/state` and
-     `/api/proxies` + proxy bridge; `Restart=always`.
-   - `multiwatch-kiosk.service` — headless Chromium on the loop URL through
-     `http://127.0.0.1:8899`; `Restart=always`.
+   - `MULTIWATCH_BACKGROUND_FILE=/opt/multiwatch/data/background.json`
+   - `MW_PROFILE_DIR=/opt/multiwatch/data/browser-profiles`
+5. Installs and starts one systemd unit:
+   - `multiwatch.service` — Node server, static build, `/api/state`,
+     `/api/proxies` + proxy bridge, and `/api/playback`. The server launches
+     and supervises one headless Chromium background worker per screen, each
+     with its own profile and proxy bridge port (`8900 + screen - 1`);
+     `Restart=always`. Any legacy `multiwatch-kiosk.service` is removed so it
+     cannot compete with the background workers.
 
 The service runs as your invoking sudo user by default. If the checkout is
 root-only, move it to `/opt/multiwatch` (`chown -R <user>:<user> /opt/multiwatch`)
@@ -82,10 +88,11 @@ or pass `--user root`.
 ## 3. Verify
 
 ```bash
-systemctl status multiwatch multiwatch-kiosk --no-pager
+systemctl status multiwatch --no-pager
 curl -s http://127.0.0.1:8787/api/health
+curl -s http://127.0.0.1:8787/api/playback | head -c 400; echo
 curl -s http://127.0.0.1:8787/api/proxies | head -c 400; echo
-journalctl -u multiwatch -u multiwatch-kiosk -f
+journalctl -u multiwatch -f
 ```
 
 Expected:
@@ -122,13 +129,13 @@ sudo bash deploy/vps-loop.sh --video 'https://youtu.be/<new-id>'
 Restart everything:
 
 ```bash
-sudo systemctl restart multiwatch multiwatch-kiosk
+sudo systemctl restart multiwatch
 ```
 
 Logs:
 
 ```bash
-journalctl -u multiwatch -u multiwatch-kiosk -f
+journalctl -u multiwatch -f
 ```
 
 Update code after syncing new files:
@@ -151,7 +158,7 @@ Uninstall:
 
 ```bash
 sudo bash deploy/vps-loop.sh --uninstall
-# Purge data too (destroys pool credentials + kiosk profile):
+# Purge data too (destroys pool credentials + browser profiles):
 sudo rm -rf /opt/multiwatch/data /etc/multiwatch
 ```
 
@@ -165,8 +172,10 @@ sudo rm -rf /opt/multiwatch/data /etc/multiwatch
   `MULTIWATCH_CHROMIUM=/path/to/chrome` in the env file.
 - **Headless detection**: YouTube occasionally challenges headless browsers.
   If the page never starts playback, try a virtual display instead:
-  `sudo bash deploy/vps-loop.sh --video <url> --mode xvfb` (installs `xvfb`).
-- **Sandbox**: if the kiosk unit restarts in a loop with a sandbox error:
+  run headless workers; no X server is needed. A YouTube challenge on a
+  datacenter IP is usually fixed by adding working proxies in Settings -> Proxy
+  pool (or custom proxies).
+- **Sandbox**: if the server worker restarts in a loop with a sandbox error:
   `sudo bash deploy/vps-loop.sh --video <url> --no-sandbox` (the installer
   already probes headless launch and enables this automatically when the
   kernel rejects Chromium's sandbox).

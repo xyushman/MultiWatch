@@ -1,5 +1,6 @@
 import { computed, ref, watch } from 'vue';
 import { getScreenNumber } from './useScreenProxy.js';
+import { isCurrentViewManaged, syncBackgroundForStore } from './useBackgroundSync.js';
 
 /**
  * 24/7 loop mode.
@@ -81,13 +82,23 @@ const failures = ref(0);
 const lastCycleAt = ref(null);
 const lastResult = ref(null);
 const log = ref([]);
+// Latest player telemetry reported by the YouTube iframe API. The background
+// worker reporter forwards this so reopened tabs can resume at the live
+// position. Kept as a plain object ref (not per-field) to avoid flooding.
+const playerInfo = ref({ currentTime: 0, duration: 0, playerState: null, at: 0 });
 
 let initialized = false;
 let storeRef = null;
 let attachTimer = null;
 let retryTimer = null;
 let running = false;
-let awaitingReplay = false; // ignore duplicate "ended" posts until the next iframe is live
+let awaitingReplay = false;
+let awaitingReplaySince = 0;
+// A remounted player must actually start playing through the new proxy; if it
+// stays on YouTube's initial unstarted state, rotate again instead of hanging.
+const REPLAY_START_TIMEOUT_MS = 30_000;
+const INITIAL_START_TIMEOUT_MS = 30_000;
+let playerWaitSince = Date.now();
 let currentIframe = null;
 let frameKey = '';
 let frameHeard = false;
@@ -211,6 +222,7 @@ async function startCycle(trigger = 'ended') {
   }
 
   running = true;
+  playerWaitSince = 0;
   phase.value = 'cycling';
   detail.value = `Verifying ${proxyCount.value} fresh proxies and switching ${getScreenNumber() ? `screen ${getScreenNumber()}'s` : ''} exit…`;
   if (trigger === 'ended') {
@@ -240,9 +252,18 @@ async function startCycle(trigger = 'ended') {
       + `${result.exitPlace ? ` (${result.exitPlace})` : ''} · ${result.verified} verified in ${(result.elapsedMs / 1000).toFixed(1)}s`,
     );
     awaitingReplay = true;
+    awaitingReplaySince = Date.now();
+    playerWaitSince = 0;
     phase.value = 'waiting';
     detail.value = `Replaying through ${result.activeTitle || 'new proxy'} · exit ${result.exitIp || 'unknown'}`;
     loopEpoch.value += 1; // remounts the player iframe so it loads through the new route
+    // On the main wall the server background workers are the playback
+    // authority: keep their config (video/screens/counts) aligned when the
+    // operator starts or reconfigures loop mode from this tab.
+    if (!getScreenNumber() && storeRef) {
+      syncBackgroundForStore(storeRef, { enabled: true, proxyCount: proxyCount.value, retrySeconds: retrySeconds.value })
+        .catch(() => {});
+    }
   } catch (err) {
     const message = err?.message || String(err);
     const failed = {
@@ -259,6 +280,10 @@ async function startCycle(trigger = 'ended') {
 
 function onEnded(source) {
   if (!enabled.value) return;
+  // The server's background worker owns proxy rotation for this screen. A
+  // client mirroring it must not run a second cycle, otherwise a viewer tab
+  // would rotate the proxy twice per end.
+  if (isCurrentViewManaged()) return;
   if (phase.value !== 'waiting') return;
   if (awaitingReplay) return;
   if (!evaluateTarget()) return;
@@ -307,12 +332,27 @@ function handleMessage(event) {
   else if (data.event === 'infoDelivery' && data.info && Number.isFinite(data.info.playerState)) {
     state = data.info.playerState;
   }
+  if (data.event === 'infoDelivery' && data.info && typeof data.info === 'object') {
+    const next = { ...playerInfo.value, at: Date.now() };
+    const cur = Number(data.info.currentTime);
+    const dur = Number(data.info.duration);
+    if (Number.isFinite(cur) && cur >= 0) next.currentTime = cur;
+    if (Number.isFinite(dur) && dur >= 0) next.duration = dur;
+    if (state !== null) next.playerState = state;
+    playerInfo.value = next;
+  } else if (state !== null) {
+    playerInfo.value = { ...playerInfo.value, playerState: state, at: Date.now() };
+  }
   if (state === null) return;
 
   if (state === 1 || state === 3) {
-    seenPlaying = true;
-    if (awaitingReplay) {
+    if (state === 1) {
+      seenPlaying = true;
+      playerWaitSince = 0;
+    }
+    if (awaitingReplay && state === 1) {
       awaitingReplay = false;
+      awaitingReplaySince = 0;
       detail.value = 'Playing — waiting for the video to end…';
     }
     return;
@@ -336,7 +376,7 @@ function tickAttach() {
     frameKey = '';
     frameHeard = false;
     seenPlaying = false;
-    awaitingReplay = false;
+    playerInfo.value = { currentTime: 0, duration: 0, playerState: null, at: Date.now() };
     if (iframe) {
       iframe.addEventListener('load', () => {
         if (iframe === currentIframe && enabled.value) {
@@ -353,9 +393,21 @@ function tickAttach() {
     frameKey = key;
     frameHeard = false;
     seenPlaying = false;
-    awaitingReplay = false;
+    // Keep awaitingReplay set across a loop-mode remount so handleMessage can
+    // clear it when the new player starts, or the watchdog below can retry.
+    playerInfo.value = { currentTime: 0, duration: 0, playerState: null, at: Date.now() };
     sendListening(currentIframe);
     return;
+  }
+
+  if (awaitingReplay && awaitingReplaySince && Date.now() - awaitingReplaySince > REPLAY_START_TIMEOUT_MS) {
+    awaitingReplay = false;
+    awaitingReplaySince = 0;
+    scheduleRetry('Replay through the new proxy did not start within 30s.');
+  } else if (!seenPlaying && !awaitingReplay && phase.value === 'waiting'
+    && playerWaitSince && Date.now() - playerWaitSince > INITIAL_START_TIMEOUT_MS) {
+    playerWaitSince = 0;
+    scheduleRetry('The video did not start through the current proxy within 30s.');
   }
 
   // If the iframe never acknowledges (e.g. the postMessage was sent while the
@@ -379,6 +431,9 @@ export function initLoopMode(store) {
   if (overrides.enabled !== undefined) enabled.value = overrides.enabled;
   if (overrides.proxyCount !== undefined) proxyCount.value = overrides.proxyCount;
   if (overrides.retrySeconds !== undefined) retrySeconds.value = overrides.retrySeconds;
+  // URL overrides may have just enabled loop mode; arm the initial-start
+  // watchdog after applying them (localStorage may still say loop is off).
+  playerWaitSince = enabled.value ? Date.now() : 0;
   if (!screenWindow) {
     persistConfig({ enabled: enabled.value, proxyCount: proxyCount.value, retrySeconds: retrySeconds.value });
   }
@@ -410,6 +465,8 @@ export function initLoopMode(store) {
 export function teardownLoopMode() {
   if (attachTimer) clearInterval(attachTimer);
   attachTimer = null;
+  awaitingReplay = false;
+  awaitingReplaySince = 0;
   if (retryTimer) clearTimeout(retryTimer);
   retryTimer = null;
   if (typeof window !== 'undefined' && messageBound) {
@@ -427,6 +484,7 @@ export function setLoopEnabled(value) {
   retryTimer = null;
   if (next) {
     failures.value = 0;
+    playerWaitSince = Date.now();
     phase.value = 'idle';
     detail.value = 'Waiting for the video to end…';
     pushLog(`Loop mode enabled — ${proxyCount.value} proxies per cycle.`);
@@ -435,6 +493,7 @@ export function setLoopEnabled(value) {
     phase.value = 'idle';
     detail.value = 'Loop mode is off.';
     awaitingReplay = false;
+    awaitingReplaySince = 0;
     pushLog('Loop mode disabled.');
   }
 }
@@ -470,6 +529,7 @@ export function useLoopMode() {
     lastCycleAt,
     lastResult,
     log,
+    playerInfo,
     isEnabled,
     running,
     statusLabel,

@@ -98,15 +98,17 @@ The installer:
   on Ubuntu is a snap, which does not work on server);
 - runs `npm ci` + `npm run build`;
 - writes `/etc/multiwatch/multiwatch.env` (`HOST=127.0.0.1`, `PORT=8787`,
-  loop URL) and starts `multiwatch.service` + `multiwatch-kiosk.service`.
+  `MW_VIDEO`, screens/proxies) and starts `multiwatch.service`, whose server
+  runs the headless Chromium background worker(s).
 
 Verify:
 
 ```bash
-systemctl status multiwatch multiwatch-kiosk --no-pager
+systemctl status multiwatch --no-pager
 curl -s http://127.0.0.1:8787/api/health; echo
+curl -s http://127.0.0.1:8787/api/playback | head -c 300; echo
 curl -s http://127.0.0.1:8787/api/proxies | head -c 300; echo
-journalctl -u multiwatch -u multiwatch-kiosk -n 30 --no-pager
+journalctl -u multiwatch -n 30 --no-pager
 ```
 
 Nothing is exposed to the internet: the server listens on `127.0.0.1:8787`,
@@ -191,13 +193,13 @@ sudo bash deploy/vps-loop.sh --video 'https://youtu.be/<new-id>'
 Restart:
 
 ```bash
-sudo systemctl restart multiwatch multiwatch-kiosk
+sudo systemctl restart multiwatch
 ```
 
 Logs:
 
 ```bash
-journalctl -u multiwatch -u multiwatch-kiosk -f
+journalctl -u multiwatch -f
 ```
 
 Update code:
@@ -237,7 +239,7 @@ sudo bash /opt/multiwatch/deploy/vps-loop.sh --uninstall
 | Card rejected at signup | Card must allow international online payments and the name must match. Try another Visa/Mastercard; some debit cards work, some don't. |
 | A1 shape missing in the shape list | Your home region has no A1 capacity at the moment, or you picked a region that doesn't offer it. |
 | "Idle" warning email / instance stopped | Reclamation. Start it again in the Console, install the ballast (§5), or upgrade to Pay As You Go while staying inside the Always Free limits. |
-| `multiwatch-kiosk` restarting in a loop | `journalctl -u multiwatch-kiosk` — if it is a sandbox error the installer already probes and adds `--no-sandbox`; rerun with `--no-sandbox` or `--mode xvfb`. |
-| Page loads, never plays | Datacenter IP + headless can get a YouTube challenge. Try `--mode xvfb`; check `journalctl`. Free proxies are slow and may return fewer than 15 — the loop retries with backoff. |
+| Server worker restarting in a loop | `journalctl -u multiwatch` — if it is a sandbox error the installer already probes and adds `--no-sandbox`; rerun with `--no-sandbox`. |
+| Page loads, never plays | Check `curl -s http://127.0.0.1:8787/api/playback`. Datacenter IP + headless can get a YouTube challenge; add working proxies in Settings -> Proxy pool. Free proxies are slow and may return fewer than 15 — the worker's loop retries with backoff. |
 | Tunnel closed after SSH | `ssh -N -L 8787:127.0.0.1:8787 altare` needs to stay open; use it only to view. |
 | You never see "out of host capacity" but instance is 1 OCPU | Check shape in Console — keep total A1 OCPUs at 2; a 1 OCPU shape works with `--proxies` lower and 480p, but 2 is within the free monthly hours. |

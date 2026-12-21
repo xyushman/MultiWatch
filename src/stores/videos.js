@@ -507,12 +507,38 @@ export const useVideosStore = defineStore('videos', () => {
     return true;
   }
 
+  /**
+   * Adopt the wall currently owned by the server's background playback:
+   * one mirrored YouTube panel per background worker. Unlike a share link
+   * this replaces any stale local wall after the server becomes authoritative.
+   */
+  function adoptBackgroundVideo(source, screens) {
+    const count = clampScreenCount(screens);
+    if (count === null) return false;
+    const normalized = normalizeSource({
+      type: source?.type || 'youtube',
+      sourceId: source?.sourceId,
+      subtype: null,
+      rawUrl: `https://www.youtube.com/watch?v=${source?.sourceId || ''}`,
+      label: 'YouTube',
+      color: '#ff0000',
+    });
+    if (!normalized || normalized.type !== 'youtube') return false;
+    mirrorMode.value = true;
+    screenCount.value = count;
+    videos.value = Array.from({ length: count }, () => makeVideo(normalized));
+    mirrorSource.value = { ...normalized };
+    soloId.value = null;
+    return true;
+  }
+
   return {
     videos, layout, screenCount, mirrorMode, soloId, mirrorSource,
     runStats, totalRuns, currentRunCount,
     addVideo, removeVideo, reorderVideos,
     setLayout, setScreenCount, setMirrorMode, setMirroredVideo, soloAudio, clearAll,
     applyRemoteState,
+    adoptBackgroundVideo,
     recordRun, runCountFor, recordCurrentRun, resetRunStats,
     rebroadcast, encodeToUrl, loadFromUrl,
   };

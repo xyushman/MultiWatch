@@ -4,19 +4,21 @@
 # What it does:
 #   * installs Node.js 22 (if missing), Chromium/Chrome and curl via apt
 #   * runs `npm ci` + `npm run build`
-#   * writes /etc/multiwatch/multiwatch.env (loop URL, loopback host, ports)
-#   * installs and starts two systemd units:
-#       multiwatch.service        Node server + proxy bridge on 127.0.0.1:8787
-#       multiwatch-kiosk.service  headless Chromium opened on the loop URL
+#   * writes /etc/multiwatch/multiwatch.env (MW_VIDEO, loopback host, ports)
+#   * installs and starts one systemd unit:
+#       multiwatch.service  Node server + proxy bridge on 127.0.0.1:8787
 #
-# Loop mode plays one YouTube video. When the player reports the video ended,
-# the page calls POST /api/proxies/cycle (verifies `--proxies` live free
-# proxies, switches egress to a different exit) and replays the video.
+# Loop mode is driven by the server itself: one headless Chromium background
+# worker per screen (MW_BACKGROUND_SCREENS, default 1), each with its own
+# profile and proxy bridge (127.0.0.1:8900 + screen - 1). Closing every browser
+# tab does not stop playback; reopening the wall attaches at the live position.
+# When a screen's video ends its worker verifies fresh proxies, switches that
+# screen's exit and replays. Background config persists in data/background.json.
 #
 # Usage:
 #   sudo bash deploy/vps-loop.sh --video 'https://www.youtube.com/watch?v=...'
 #   sudo bash deploy/vps-loop.sh --video dQw4w9WgXcQ --proxies 15 --retry 15
-#   sudo bash deploy/vps-loop.sh --video <url> --mode xvfb --no-sandbox
+#   sudo bash deploy/vps-loop.sh --video dQw4w9WgXcQ --screens 3
 #   sudo bash deploy/vps-loop.sh --uninstall
 set -euo pipefail
 
@@ -31,6 +33,7 @@ KIOSK_UNIT="${UNIT_DIR}/multiwatch-kiosk.service"
 
 VIDEO=""
 PROXIES="15"
+SCREENS="1"
 RETRY="15"
 PORT="8787"
 BRIDGE_PORT="8899"
@@ -50,14 +53,15 @@ Options:
   --video <url|id>     YouTube video to loop (required on first install)
   --proxies <1-25>     Fresh verified proxies per cycle (default 15)
   --retry <5-600>      Seconds before retrying a failed proxy switch (default 15)
+  --screens <1-60>     Background screen workers, one proxy/exit each (default 1)
   --port <1-65535>     Local wall server port (default 8787)
   --bridge-port <n>    Local proxy bridge port (default 8899)
   --user <name>        Service user (default: invoking sudo user / current user)
-  --mode <headless|xvfb>  Browser display mode (default headless; xvfb = virtual display)
+  --mode <headless|xvfb>  Accepted for compatibility; background workers always run headless
   --no-sandbox         Start Chromium with --no-sandbox (needed on some VPS kernels)
   --no-apt             Never call apt-get (all dependencies must already exist)
   --no-start           Install units but do not start/restart them
-  --uninstall          Stop and remove both systemd units (keeps data + env file)
+  --uninstall          Stop and remove the systemd unit (keeps data + env file)
   -h, --help           Show this help
 EOF
 }
@@ -82,6 +86,8 @@ while [ $# -gt 0 ]; do
     --video=*) VIDEO="${1#*=}"; shift ;;
     --proxies) PROXIES="${2:-}"; shift 2 ;;
     --proxies=*) PROXIES="${1#*=}"; shift ;;
+    --screens) SCREENS="${2:-}"; shift 2 ;;
+    --screens=*) SCREENS="${1#*=}"; shift ;;
     --retry) RETRY="${2:-}"; shift 2 ;;
     --retry=*) RETRY="${1#*=}"; shift ;;
     --port) PORT="${2:-}"; shift 2 ;;
@@ -119,7 +125,7 @@ if [ "$UNINSTALL" = "1" ]; then
   systemctl disable --now multiwatch-kiosk.service multiwatch.service 2>/dev/null || true
   rm -f "$KIOSK_UNIT" "$SERVER_UNIT"
   systemctl daemon-reload 2>/dev/null || true
-  echo "Removed multiwatch.service and multiwatch-kiosk.service."
+  echo "Removed multiwatch.service (and any legacy multiwatch-kiosk.service)."
   echo "Kept ${ENV_FILE} and ${DATA_DIR} (delete them manually to purge; the pool file holds proxy credentials)."
   exit 0
 fi
@@ -131,6 +137,7 @@ fi
 
 require_int "--proxies" "$PROXIES" 1 25
 require_int "--retry" "$RETRY" 5 600
+require_int "--screens" "$SCREENS" 1 60
 require_int "--port" "$PORT" 1 65535
 require_int "--bridge-port" "$BRIDGE_PORT" 1 65535
 if [ "$PORT" = "$BRIDGE_PORT" ]; then
@@ -397,14 +404,7 @@ fi
 echo "==> Browser: ${CHROMIUM_BIN}"
 
 if [ "$KIOSK_MODE" = "xvfb" ]; then
-  if ! command -v xvfb-run >/dev/null 2>&1 || ! command -v xauth >/dev/null 2>&1; then
-    ensure_apt_updated
-    apt_install xvfb xauth
-  fi
-  if ! command -v xvfb-run >/dev/null 2>&1 || ! command -v xauth >/dev/null 2>&1; then
-    echo "error: xvfb-run/xauth are still missing after installing xvfb" >&2
-    exit 1
-  fi
+  echo "note: --mode xvfb is legacy; server background workers run headless." >&2
 fi
 
 # Probe headless launch as the service user. If the kernel refuses Chromium's
@@ -441,11 +441,11 @@ if [ "$NO_SANDBOX" = "0" ]; then
     echo "warning: Chromium headless probe failed with sandbox; retrying with --no-sandbox" >&2
     NO_SANDBOX="1"
     if ! probe_browser 1; then
-      echo "warning: Chromium headless probe still failed; check journalctl -u multiwatch-kiosk after install" >&2
+      echo "warning: Chromium headless probe still failed; check journalctl -u multiwatch after install" >&2
     fi
   fi
 elif ! probe_browser 1; then
-  echo "warning: Chromium headless probe failed; check journalctl -u multiwatch-kiosk after install" >&2
+  echo "warning: Chromium headless probe failed; check journalctl -u multiwatch after install" >&2
 fi
 
 echo "==> Building Multiwatch"
@@ -462,9 +462,14 @@ chown -R "$RUN_USER:$RUN_GROUP" "$DATA_DIR"
 chmod 700 "$DATA_DIR"
 
 if [ -z "$VIDEO" ] && [ -f "$ENV_FILE" ]; then
-  existing_url="$(sed -n 's/^WATCH_URL=//p' "$ENV_FILE" | head -n1)"
-  if [ -n "$existing_url" ]; then
-    VIDEO="$(WATCH_URL="$existing_url" "$NODE_BIN" -e 'try { const u = new URL(process.env.WATCH_URL); const v = u.searchParams.get("v"); if (v && v.startsWith("yt:")) process.stdout.write(v); } catch {}')"
+  existing_video="$(sed -n 's/^MW_VIDEO=//p' "$ENV_FILE" | head -n1)"
+  if [ -n "$existing_video" ]; then
+    VIDEO="$existing_video"
+  else
+    existing_url="$(sed -n 's/^WATCH_URL=//p' "$ENV_FILE" | head -n1)"
+    if [ -n "$existing_url" ]; then
+      VIDEO="$(WATCH_URL="$existing_url" "$NODE_BIN" -e 'try { const u = new URL(process.env.WATCH_URL); const v = u.searchParams.get("v"); if (v && v.startsWith("yt:")) process.stdout.write(v); } catch {}')"
+    fi
   fi
 fi
 if [ -z "$VIDEO" ]; then
@@ -473,6 +478,11 @@ if [ -z "$VIDEO" ]; then
 fi
 
 WATCH_URL="$("$NODE_BIN" "$SCRIPT_DIR/loop-url.mjs" "$VIDEO" --proxies "$PROXIES" --retry "$RETRY" --origin "http://127.0.0.1:${PORT}")"
+LOOP_VIDEO="$(WATCH_URL="$WATCH_URL" "$NODE_BIN" -e 'try { const u = new URL(process.env.WATCH_URL); const v = u.searchParams.get("v"); if (v) process.stdout.write(v); } catch {}')"
+if [ -z "$LOOP_VIDEO" ]; then
+  echo "error: could not resolve a YouTube video id from --video" >&2
+  exit 2
+fi
 
 umask 077
 cat > "$ENV_FILE" <<EOF
@@ -480,12 +490,19 @@ cat > "$ENV_FILE" <<EOF
 PORT=${PORT}
 HOST=127.0.0.1
 MULTIWATCH_BRIDGE_PORT=${BRIDGE_PORT}
+MULTIWATCH_SCREEN_BRIDGE_BASE=8900
 MULTIWATCH_POOL_FILE=${DATA_DIR}/proxy-pool.json
-WATCH_URL=${WATCH_URL}
-MULTIWATCH_KIOSK_PROFILE=${DATA_DIR}/chromium-profile
-MULTIWATCH_KIOSK_MODE=${KIOSK_MODE}
-MULTIWATCH_KIOSK_NO_SANDBOX=${NO_SANDBOX}
+MULTIWATCH_DATA_FILE=${DATA_DIR}/state.json
+MULTIWATCH_BACKGROUND_FILE=${DATA_DIR}/background.json
+MW_PROFILE_DIR=${DATA_DIR}/browser-profiles
+MW_VIDEO=${LOOP_VIDEO}
+MW_BACKGROUND_SCREENS=${SCREENS}
+MW_PROXIES=${PROXIES}
+MW_RETRY=${RETRY}
+MW_NO_SANDBOX=${NO_SANDBOX}
+MULTIWATCH_CHROME=${CHROMIUM_BIN}
 MULTIWATCH_CHROMIUM=${CHROMIUM_BIN}
+WATCH_URL=${WATCH_URL}
 EOF
 chmod 600 "$ENV_FILE"
 umask 022
@@ -502,12 +519,18 @@ render_unit() {
   chmod 644 "$dest"
 }
 
-chmod 755 "$SCRIPT_DIR/run-kiosk.sh" "$SCRIPT_DIR/vps-loop.sh" "$SCRIPT_DIR/loop-url.mjs" 2>/dev/null || true
+chmod 755 "$SCRIPT_DIR/vps-loop.sh" "$SCRIPT_DIR/loop-url.mjs" 2>/dev/null || true
 render_unit "$SCRIPT_DIR/systemd/multiwatch.service.in" "$SERVER_UNIT"
-render_unit "$SCRIPT_DIR/systemd/multiwatch-kiosk.service.in" "$KIOSK_UNIT"
+
+# The server now manages its own headless Chromium worker(s); remove any
+# legacy external kiosk unit so it cannot compete with the background worker.
+if [ -f "$KIOSK_UNIT" ]; then
+  systemctl disable --now multiwatch-kiosk.service 2>/dev/null || true
+  rm -f "$KIOSK_UNIT"
+fi
 
 systemctl daemon-reload
-systemctl enable multiwatch.service multiwatch-kiosk.service >/dev/null
+systemctl enable multiwatch.service >/dev/null
 
 if [ "$NO_START" = "0" ]; then
   systemctl restart multiwatch.service
@@ -522,23 +545,26 @@ if [ "$NO_START" = "0" ]; then
   if [ "$health_ok" != "1" ]; then
     echo "warning: server did not answer /api/health yet; see journalctl -u multiwatch" >&2
   fi
-  systemctl restart multiwatch-kiosk.service
 fi
 
 cat <<EOF
 
 Multiwatch 24/7 loop mode installed.
   Watch URL : ${WATCH_URL}
+  Video     : ${LOOP_VIDEO}
   Server    : http://127.0.0.1:${PORT}  (loopback only)
-  Bridge    : http://127.0.0.1:${BRIDGE_PORT}
-  Browser   : ${CHROMIUM_BIN} (${KIOSK_MODE}, no-sandbox=${NO_SANDBOX})
+  Bridge    : http://127.0.0.1:${BRIDGE_PORT}  (screens use 8900 + screen - 1)
+  Screens   : ${SCREENS} background worker(s)
+  Browser   : ${CHROMIUM_BIN} (headless, no-sandbox=${NO_SANDBOX})
   Env file  : ${ENV_FILE}
   Pool data : ${DATA_DIR}/proxy-pool.json
-  Units     : multiwatch.service, multiwatch-kiosk.service
+  BG config : ${DATA_DIR}/background.json
+  Unit      : multiwatch.service
 
 Useful commands:
-  systemctl status multiwatch multiwatch-kiosk
-  journalctl -u multiwatch -u multiwatch-kiosk -f
+  systemctl status multiwatch
+  journalctl -u multiwatch -f
+  curl -s http://127.0.0.1:${PORT}/api/playback
   curl -s http://127.0.0.1:${PORT}/api/proxies
   sudo bash deploy/vps-loop.sh --video <new YouTube URL>
   sudo bash deploy/vps-loop.sh --uninstall
